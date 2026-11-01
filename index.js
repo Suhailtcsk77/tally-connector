@@ -3201,6 +3201,141 @@ if (CUSTOMER_SYNC_PREVIEW_ONLY) {
 }
 
 
+const customerBalanceSyncCacheFile = path.join(
+  appDataDirectory,
+  'customer-balance-sync-cache.json'
+);
+
+let customerBalanceSyncInProgress = false;
+
+async function syncCustomerBalancesToSupabase() {
+  if (customerBalanceSyncInProgress) return;
+
+  customerBalanceSyncInProgress = true;
+
+  try {
+    if (!tallyCompanyId || !supabaseUrl || !supabaseKey || !bridgeSecret) {
+      throw new Error('Customer balance sync configuration missing');
+    }
+
+    await assertActiveCompanyMatchesEnv();
+
+    const customers = await fetchCustomersFromTally();
+
+    const cacheRoot =
+      loadJsonFile(customerBalanceSyncCacheFile) || {};
+
+    if (!cacheRoot.byCompany) {
+      cacheRoot.byCompany = {};
+    }
+
+    const companyCache =
+      cacheRoot.byCompany[tallyCompanyId] || {};
+
+    const normalize = value =>
+      String(value ?? '')
+        .normalize('NFKC')
+        .trim()
+        .replace(/\s+/g, ' ')
+        .toLowerCase();
+
+    // Never sync an ambiguous duplicate Tally ledger name.
+    const counts = new Map();
+
+    for (const customer of customers) {
+      const key = normalize(customer.customer_name);
+      counts.set(key, (counts.get(key) || 0) + 1);
+    }
+
+    let updated = 0;
+    let unchanged = 0;
+
+    for (const customer of customers) {
+      const key = normalize(customer.customer_name);
+      const balance = Number(customer.balance);
+
+      if (
+        !key ||
+        counts.get(key) !== 1 ||
+        !Number.isFinite(balance)
+      ) {
+        continue;
+      }
+
+      const cached = companyCache[key];
+
+      // Same method as product sync:
+      // compare Tally data with local cache first.
+      if (
+        cached &&
+        cached.customer_id &&
+        cached.tally_balance === balance
+      ) {
+        unchanged++;
+        continue;
+      }
+
+      // Only changed or uncached balances reach Supabase.
+      const response = await axios.post(
+        `${supabaseUrl.replace(/\/+$/, '')}/functions/v1/tally-bridge-customer-balances`,
+        {
+          bridge_secret: bridgeSecret,
+          customer_name: customer.customer_name,
+          tally_balance: balance
+        },
+        {
+          headers: {
+            'Content-Type': 'application/json',
+            apikey: supabaseKey,
+            Authorization: `Bearer ${supabaseKey}`
+          },
+          timeout: 60000
+        }
+      );
+
+      if (response.data?.success !== true) {
+        throw new Error(
+          response.data?.error ||
+          'Supabase did not confirm customer balance sync'
+        );
+      }
+
+      // Cache only after confirmed Supabase success.
+      companyCache[key] = {
+        customer_id: String(response.data.customer_id),
+        tally_balance: balance
+      };
+
+      cacheRoot.byCompany[tallyCompanyId] = companyCache;
+
+      if (!saveJsonFile(customerBalanceSyncCacheFile, cacheRoot)) {
+        throw new Error('Could not save customer balance cache');
+      }
+
+      if (response.data.action === 'updated') {
+        updated++;
+      } else {
+        unchanged++;
+      }
+    }
+
+    console.log(
+      `[CUSTOMER BALANCE SYNC] Updated: ${updated}, ` +
+      `unchanged: ${unchanged}`
+    );
+
+  } catch (error) {
+    console.error(
+      '[CUSTOMER BALANCE SYNC ERROR]',
+      error.response?.data?.error || error.message
+    );
+  } finally {
+    customerBalanceSyncInProgress = false;
+  }
+}
+
+
+
 // ========================================
 // RECEIVE MANUAL PRODUCT-SYNC COMMAND
 // ========================================
@@ -3384,6 +3519,13 @@ setInterval(async () => {
     productSyncInProgress = false;
   }
 }, PRODUCT_SYNC_INTERVAL_MS);
+
+// Automatically check customer balances every 60 seconds.
+const CUSTOMER_BALANCE_SYNC_INTERVAL_MS = 60 * 1000;
+
+setInterval(() => {
+  syncCustomerBalancesToSupabase();
+}, CUSTOMER_BALANCE_SYNC_INTERVAL_MS);
 
 
  // Record the initial product baseline immediately when
