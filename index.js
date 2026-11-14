@@ -5006,8 +5006,9 @@ function prepareInvoiceItemsForTally(
   }
 
 
-  return lineItems.map(
-    (item) => {
+  return lineItems
+  .filter((item) => Number(item.pack_status ?? 0) !== 2)
+  .map((item) => {
 
       const productName =
         getLineItemProductName(item);
@@ -5020,58 +5021,43 @@ function prepareInvoiceItemsForTally(
       const packStatus =
         Number(item.pack_status || 0);
 
-
-      let quantity =
-        0;
+      // Out-of-stock item: do not send to Tally.
 
 
-      let unit =
-        '';
+      const originalQuantity = toNumber(item.quantity, 0);
 
+if (!Number.isFinite(originalQuantity) || originalQuantity <= 0) {
+  throw new Error(
+    `Invalid original order quantity for product: ${productName}`
+  );
+}
 
-      if (
-        packStatus === 1
-      ) {
+let quantity;
+let unit;
 
-        quantity =
-          Number(
-            item.pack_quantity || 0
-          );
+if (packStatus === 1) {
+  quantity = toNumber(item.pack_quantity, 0);
+  unit = cleanUnit(item.pack_unit || item.unit);
+} else {
+  quantity = originalQuantity;
+  unit = cleanUnit(item.unit);
+}
 
-
-        unit =
-          cleanUnit(
-            item.pack_unit ||
-            item.unit
-          );
-
-      } else {
-
-        quantity =
-          Number(
-            item.quantity || 0
-          );
-
-
-        unit =
-          cleanUnit(
-            item.unit
-          );
-
-      }
+if (!Number.isFinite(quantity) || quantity <= 0) {
+  throw new Error(
+    `Invalid packing quantity for product: ${productName}. ` +
+    `pack_status=${packStatus}, ` +
+    `pack_quantity=${item.pack_quantity}, ` +
+    `quantity=${item.quantity}`
+  );
+}
 
 
       // =================================
       // GROSS TOTAL
       // =================================
 
-      const grossTotal =
-        Number(
-          item.line_totel ??
-          item.line_total ??
-          0
-        );
-
+      const grossTotal = getLineItemTotal(item);
 
       // =================================
       // GET GST RATE
@@ -6602,89 +6588,55 @@ function parseTallyProductGSTRates(
         }
 
 
-        // =================================
-        // PACK STATUS
-        // =================================
+// =================================
+// PACK STATUS
+// =================================
 
-        const packStatus =
-          Number(
-            item.pack_status ||
-            0
-          );
+const packStatus = Number(item.pack_status ?? 0);
 
+// Status 2 = Out of stock. Skip this product.
+if (packStatus === 2) {
+  continue;
+}
 
-        let quantity =
-          0;
+// Original ordered quantity
+const originalQuantity = toNumber(item.quantity, 0);
 
+if (!Number.isFinite(originalQuantity) || originalQuantity <= 0) {
+  throw new Error(
+    `Invalid original order quantity for product: ${productName}`
+  );
+}
 
-        let unit =
-          'Nos';
+let quantity;
+let unit;
 
+// Status 1 = Packed
+if (packStatus === 1) {
+  quantity = toNumber(item.pack_quantity, 0);
+  unit = cleanUnit(item.pack_unit || item.unit);
+}
 
-        // =================================
-        // AFTER PACKING
-        // =================================
+// Status 0 = Not packed
+else if (packStatus === 0) {
+  quantity = originalQuantity;
+  unit = cleanUnit(item.unit);
+}
 
-        if (
-          packStatus === 1
-        ) {
+else {
+  throw new Error(
+    `Unknown pack status ${packStatus} for product: ${productName}`
+  );
+}
 
-          quantity =
-            toNumber(
-
-              item.pack_quantity,
-
-              0
-
-            );
-
-
-          unit =
-            cleanUnit(
-
-              item.pack_unit ||
-              item.unit
-
-            );
-
-        }
-
-
-        // =================================
-        // BEFORE PACKING
-        // =================================
-
-        else {
-
-          quantity =
-            toNumber(
-
-              item.quantity,
-
-              0
-
-            );
-
-
-          unit =
-            cleanUnit(
-              item.unit
-            );
-
-        }
-
-
-        if (
-          quantity <= 0
-        ) {
-
-          throw new Error(
-
-            `Invalid quantity for product: ${productName}`
-
-          );
-
-        }
+if (!Number.isFinite(quantity) || quantity <= 0) {
+  throw new Error(
+    `Invalid packing quantity for ${productName}. ` +
+    `pack_status=${packStatus}, ` +
+    `pack_quantity=${item.pack_quantity}, ` +
+    `original_quantity=${item.quantity}`
+  );
+}
 
 
         // =================================
@@ -6692,11 +6644,8 @@ function parseTallyProductGSTRates(
         //
         // This is the GST-inclusive amount.
         // =================================
-
-        const grossTotal =
-          getLineItemTotal(
-            item
-          );
+// Use the updated line total directly from Supabase.
+const grossTotal = getLineItemTotal(item);
 
 
         if (
@@ -6966,6 +6915,9 @@ function parseTallyProductGSTRates(
       const salesVoucherType =
   await getSalesVoucherType();
 
+  const isPosVoucher =
+  /\bPOS\b/i.test(String(salesVoucherType || ''));
+
 if (!salesVoucherType) {
   throw new Error(
     'Could not determine Sales Voucher Type from Tally.'
@@ -6999,10 +6951,6 @@ if (!salesVoucherType) {
       // CALCULATE TOTAL
       // =================================
 
-      const totalAmount =
-        calculateInvoiceTotal(
-          lineItems
-        );
       
 
       // =================================
@@ -7015,6 +6963,19 @@ const preparedItems =
     productGSTRates,
     gstEnabled
   );
+
+if (preparedItems.length === 0) {
+  throw new Error(
+    'No available items to invoice after packing.'
+  );
+}
+
+const totalAmount = Number(
+  preparedItems.reduce(
+    (sum, item) => sum + item.grossTotal,
+    0
+  ).toFixed(2)
+);
 // =================================
 // SPLIT VOUCHERS BY GST RATE
 // =================================
@@ -7046,7 +7007,11 @@ if (
       });
     }
 
-    groups.get(rate).lineItems.push(lineItems[index]);
+    const invoiceableLineItems = lineItems.filter(
+  item => Number(item.pack_status ?? 0) !== 2
+);
+
+groups.get(rate).lineItems.push(invoiceableLineItems[index]);
   });
 
   const voucherResults = [];
@@ -7432,9 +7397,14 @@ console.log(
           </VOUCHERTYPENAME>
 
 
-          <PARTYLEDGERNAME>
-            ${escapeXml(customerName)}
-          </PARTYLEDGERNAME>
+          ${isPosVoucher ? `
+  <POSGIFTLEDGER>${escapeXml(customerName)}</POSGIFTLEDGER>
+  <PARTYNAME>${escapeXml(customerName)}</PARTYNAME>
+  <PARTYMAILINGNAME>${escapeXml(customerName)}</PARTYMAILINGNAME>
+  <PARTYLEDGERNAME>${escapeXml(customerName)}</PARTYLEDGERNAME>
+` : `
+  <PARTYLEDGERNAME>${escapeXml(customerName)}</PARTYLEDGERNAME>
+`}
 
 
           <PERSISTEDVIEW>
@@ -7446,25 +7416,24 @@ console.log(
           <!-- CUSTOMER / PARTY ENTRY -->
           <!-- ========================= -->
 
-          <LEDGERENTRIES.LIST>
-
-
-            <LEDGERNAME>
-              ${escapeXml(customerName)}
-            </LEDGERNAME>
-
-
-            <ISDEEMEDPOSITIVE>
-              Yes
-            </ISDEEMEDPOSITIVE>
-
-
-            <AMOUNT>
-              -${formatAmount(roundedTotal)}
-            </AMOUNT>
-
-
-          </LEDGERENTRIES.LIST>
+          ${isPosVoucher ? `
+  <LEDGERENTRIES.LIST>
+    <LEDGERNAME>${escapeXml(customerName)}</LEDGERNAME>
+    <POSPAYMENTTYPE>Gift</POSPAYMENTTYPE>
+    <ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>
+    <REMOVEZEROENTRIES>Yes</REMOVEZEROENTRIES>
+    <ISPARTYLEDGER>Yes</ISPARTYLEDGER>
+    <ISLASTDEEMEDPOSITIVE>Yes</ISLASTDEEMEDPOSITIVE>
+    <AMOUNT>-${formatAmount(roundedTotal)}</AMOUNT>
+  </LEDGERENTRIES.LIST>
+` : `
+  <LEDGERENTRIES.LIST>
+    <LEDGERNAME>${escapeXml(customerName)}</LEDGERNAME>
+    <ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>
+    <ISPARTYLEDGER>Yes</ISPARTYLEDGER>
+    <AMOUNT>-${formatAmount(roundedTotal)}</AMOUNT>
+  </LEDGERENTRIES.LIST>
+`}
 
 
           <!-- ========================= -->
