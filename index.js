@@ -2253,6 +2253,101 @@ function resolveProductSyncStockGroupGstRate(
 
 
 
+
+let stockPermissionCache = null;
+let stockPermissionCheckedAt = 0;
+
+const STOCK_PERMISSION_CACHE_MS = 5 * 60 * 1000;
+
+async function isStockUpdationEnabled() {
+  const now = Date.now();
+
+  if (
+    stockPermissionCache !== null &&
+    now - stockPermissionCheckedAt < STOCK_PERMISSION_CACHE_MS
+  ) {
+    return stockPermissionCache;
+  }
+
+  const response = await axios.post(
+    `${supabaseUrl.replace(/\/+$/, '')}/functions/v1/tally-bridge-products`,
+    {
+      bridge_secret: bridgeSecret,
+      action: 'stock_status'
+    },
+    {
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: supabaseKey,
+        Authorization: `Bearer ${supabaseKey}`
+      },
+      timeout: 30000
+    }
+  );
+
+  if (
+    response.data?.success !== true ||
+    typeof response.data.stock_updation_req !== 'boolean'
+  ) {
+    throw new Error(
+      response.data?.error ||
+      'Cannot read stock update permission'
+    );
+  }
+
+  stockPermissionCache = response.data.stock_updation_req;
+  stockPermissionCheckedAt = Date.now();
+
+  console.log(
+    '[STOCK PERMISSION]',
+    stockPermissionCache ? 'ENABLED' : 'DISABLED'
+  );
+
+  return stockPermissionCache;
+}
+
+const missingStockProducts = new Map();
+
+const MISSING_STOCK_RETRY_MS = 30 * 60 * 1000;
+
+
+
+async function syncOneProductClosingStock(tallyGuid, closingStock) {
+  const response = await axios.post(
+    `${supabaseUrl.replace(/\/+$/, '')}/functions/v1/tally-bridge-products`,
+    {
+      bridge_secret: bridgeSecret,
+      action: 'stock_only',
+      tally_guid: tallyGuid,
+      closing_stock: closingStock
+    },
+    {
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: supabaseKey,
+        Authorization: `Bearer ${supabaseKey}`
+      },
+      timeout: 30000
+    }
+  );
+
+  if (
+    response.data?.success !== true ||
+    !['stock_updated', 'stock_unchanged'].includes(
+      response.data?.action
+    )
+  ) {
+    throw new Error(
+      response.data?.error || 'Stock update failed'
+    );
+  }
+
+  return response.data;
+}
+
+
+
+
 // ========================================
 // MANUAL PRODUCT SYNC
 // ========================================
@@ -2303,6 +2398,7 @@ const gstFetchFields = tallyCompanyGstEnabled
             <FETCH>GUID</FETCH>
             <FETCH>Parent</FETCH>
             <FETCH>BaseUnits</FETCH>
+            <FETCH>ClosingBalance</FETCH>
             <FETCH>PartNo</FETCH>
             <FETCH>Description</FETCH>
             <FETCH>StandardCostList</FETCH>
@@ -2440,11 +2536,27 @@ const identityKey = tallyGuidKey
 
 
 
+// Read closing stock from Tally
+const rawClosingStock = getTagValue(itemXml, 'CLOSINGBALANCE');
+
+// Convert stock to a number
+const parsedClosingStock =
+  rawClosingStock === null
+    ? null
+    : getStockNumber(rawClosingStock);
+
+// Negative stock becomes zero
+const closingStock =
+  parsedClosingStock === null
+    ? null
+    : Math.max(0, parsedClosingStock);
+
+// Create product
 const product = {
   product_name: name,
+  closing_stock: closingStock,
 
   // Tally "Under" -> Supabase category
-  category: getTagValue(itemXml, 'PARENT') || null,
 
   // Tally "Category" -> Supabase brand
   brand: getTagValue(itemXml, 'CATEGORY') || null,
@@ -2634,6 +2746,13 @@ productsByIdentity.set(identityKey, {
 // Use the local cache before making any Supabase request.
 const cacheRoot = loadJsonFile(stockCacheFile) || {};
 
+if (!cacheRoot.stockSyncByCompany) {
+  cacheRoot.stockSyncByCompany = {};
+}
+
+const stockCompanyCache =
+  cacheRoot.stockSyncByCompany[tallyCompanyId] || {};
+
 if (
   !cacheRoot.productSyncByCompany ||
   typeof cacheRoot.productSyncByCompany !== 'object'
@@ -2651,6 +2770,7 @@ const companyCache =
     ? previousCompanyCache
     : {};
 
+let createdInitialProductBaseline = false;
 
 const initialProductImportEnabled =
   String(
@@ -2691,18 +2811,15 @@ if (
     'nothing uploaded to Supabase.'
   );
 
-  return {
-    inserted: 0,
-    updated: 0,
-    unchanged: products.length,
-    baselineOnly: true
-  };
+  createdInitialProductBaseline = true;
 }
 
 
 let inserted = 0;
 let updated = 0;
 let unchanged = 0;
+
+if (!createdInitialProductBaseline) {
 
 for (const item of products) {
   const productKey = item.product_key;
@@ -2759,7 +2876,187 @@ if (saveResult.action === 'inserted') {
 
   // Update the cache only after the write succeeded.
   companyCache[productKey] = fingerprint;
+
+  const uploadedGuid = String(
+  fields.tally_guid || ''
+).trim().toLowerCase();
+
+if (uploadedGuid) {
+  missingStockProducts.delete(
+    `${tallyCompanyId}:${uploadedGuid}`
+  );
 }
+
+cacheRoot.productSyncByCompany[tallyCompanyId] =
+  companyCache;
+
+if (!saveJsonFile(stockCacheFile, cacheRoot)) {
+  throw new Error(
+    'Could not save product cache after successful upload'
+  );
+}
+
+}
+
+} 
+
+
+  // ========================================
+  // CLOSING STOCK SYNC
+  // ========================================
+
+  let stockUpdated = 0;
+  let stockUnchanged = 0;
+  let stockSkipped = 0;
+  let stockErrors = 0;
+
+  // Failure to read permission must stop stock writes.
+  // This does not change the earlier product-sync logic.
+  
+const hasPendingStockChanges = products.some(item => {
+  const guid = String(item.fields.tally_guid || '').trim();
+  const closingStock = item.fields.closing_stock;
+
+  if (
+    !guid ||
+    closingStock === null ||
+    closingStock === undefined ||
+    !Number.isFinite(closingStock)
+  ) {
+    return false;
+  }
+
+  return stockCompanyCache[item.product_key] !== closingStock;
+});
+
+const stockEnabled = hasPendingStockChanges
+  ? await isStockUpdationEnabled()
+  : false;
+
+if (stockEnabled) {
+  for (const item of products) {
+
+      const guid = String(item.fields.tally_guid || '').trim();
+      const closingStock = item.fields.closing_stock;
+
+      if (
+        !guid ||
+        closingStock === null ||
+        closingStock === undefined ||
+        !Number.isFinite(closingStock)
+      ) {
+        stockSkipped++;
+        continue;
+      }
+
+
+const missingStockKey =
+  `${tallyCompanyId}:${guid.toLowerCase()}`;
+
+const retryAfter =
+  missingStockProducts.get(missingStockKey) || 0;
+
+if (Date.now() < retryAfter) {
+  stockSkipped++;
+  continue;
+}
+
+if (retryAfter) {
+  missingStockProducts.delete(missingStockKey);
+}
+
+
+      const previousStock = stockCompanyCache[item.product_key];
+
+      if (
+        previousStock !== undefined &&
+        previousStock === closingStock
+      ) {
+        stockUnchanged++;
+        continue;
+      }
+
+      try {
+        await assertActiveCompanyMatchesEnv();
+
+        const result = await syncOneProductClosingStock(
+          guid,
+          closingStock
+        );
+
+        // Only cache values confirmed by Supabase.
+        stockCompanyCache[item.product_key] =
+          result.closing_stock;
+
+        cacheRoot.stockSyncByCompany[tallyCompanyId] =
+          stockCompanyCache;
+
+        if (!saveJsonFile(stockCacheFile, cacheRoot)) {
+          throw new Error('Cannot save closing stock cache');
+        }
+
+        if (result.action === 'stock_updated') {
+          stockUpdated++;
+        } else {
+          stockUnchanged++;
+        }
+
+      
+} catch (error) {
+  const status = error.response?.status;
+
+  const serverError = String(
+    error.response?.data?.error ||
+    error.response?.data?.message ||
+    ''
+  );
+
+  const isMissingProduct =
+    status === 404 &&
+    /product.*not found|product.*does not exist/i.test(
+      serverError
+    );
+
+  if (isMissingProduct) {
+    missingStockProducts.set(
+      missingStockKey,
+      Date.now() + MISSING_STOCK_RETRY_MS
+    );
+
+    stockSkipped++;
+
+    console.warn(
+      '[PRODUCT STOCK SYNC] Product missing in Supabase. ' +
+      'Retry after 30 minutes:',
+      item.fields.product_name
+    );
+
+    continue;
+  }
+
+  stockErrors++;
+
+  console.error(
+    '[PRODUCT STOCK SYNC ERROR]',
+    item.fields.product_name,
+    serverError || error.message
+  );
+}
+
+    }
+  }
+
+  console.log('[PRODUCT STOCK SYNC]', {
+    enabled: stockEnabled,
+    updated: stockUpdated,
+    unchanged: stockUnchanged,
+    skipped: stockSkipped,
+    errors: stockErrors
+  });
+
+  // Preserve the original detail cache below this point.
+
+
 
 companyCache.__initialBaselineComplete = true;
 
@@ -2780,6 +3077,8 @@ companyCache.__initialBaselineComplete = true;
 
   return { inserted, updated, unchanged };
 }
+
+
 
 
 async function fetchCustomersFromTally() {
