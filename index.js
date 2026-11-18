@@ -3508,7 +3508,9 @@ const customerBalanceSyncCacheFile = path.join(
 let customerBalanceSyncInProgress = false;
 
 async function syncCustomerBalancesToSupabase() {
-  if (customerBalanceSyncInProgress) return;
+  if (customerBalanceSyncInProgress) {
+  throw new Error('Customer balance sync already running.');
+}
 
   customerBalanceSyncInProgress = true;
 
@@ -3622,15 +3624,20 @@ async function syncCustomerBalancesToSupabase() {
       `[CUSTOMER BALANCE SYNC] Updated: ${updated}, ` +
       `unchanged: ${unchanged}`
     );
+    return { updated, unchanged };
 
-  } catch (error) {
-    console.error(
-      '[CUSTOMER BALANCE SYNC ERROR]',
-      error.response?.data?.error || error.message
-    );
-  } finally {
-    customerBalanceSyncInProgress = false;
-  }
+  
+} catch (error) {
+  console.error(
+    '[CUSTOMER BALANCE SYNC ERROR]',
+    error.response?.data?.error || error.message
+  );
+
+  throw error;
+} finally {
+  customerBalanceSyncInProgress = false;
+}
+
 }
 
 
@@ -3641,6 +3648,7 @@ async function syncCustomerBalancesToSupabase() {
 
 let productSyncInProgress = false;
 let productSyncEnabled = true;
+let automaticDataSyncEnabled = true;
 let startupCompanyName = null;
 let productSyncBlocked = false;
 let commandBuffer = '';
@@ -3748,6 +3756,81 @@ if (command.command === 'sync-customers-once') {
 }
 
 
+if (command.command === 'set-auto-data-sync') {
+  if (typeof command.enabled === 'boolean') {
+    automaticDataSyncEnabled = command.enabled;
+  }
+
+  process.stdout.write(
+    'AUTO_SYNC_RESULT:' +
+    JSON.stringify({
+      enabled: automaticDataSyncEnabled
+    }) + '\n'
+  );
+
+  continue;
+}
+
+if (command.command === 'sync-data') {
+  if (productSyncInProgress || customerBalanceSyncInProgress) {
+    process.stdout.write(
+      'SYNC_DATA_RESULT:' +
+      JSON.stringify({
+        success: false,
+        products: null,
+        customers: null,
+        errors: ['Another sync is already running.']
+      }) + '\n'
+    );
+
+    continue;
+  }
+
+  productSyncInProgress = true;
+
+  (async () => {
+    const result = {
+      success: true,
+      products: null,
+      customers: null,
+      errors: []
+    };
+
+    try {
+      result.products = {
+        success: true,
+        ...(await syncProductsToSupabase())
+      };
+    } catch (error) {
+      result.success = false;
+      result.products = { success: false };
+      result.errors.push('Products: ' + error.message);
+    } finally {
+      productSyncInProgress = false;
+    }
+
+    try {
+      result.customers = {
+        success: true,
+        ...(await syncCustomerBalancesToSupabase())
+      };
+    } catch (error) {
+      result.success = false;
+      result.customers = { success: false };
+      result.errors.push('Balances: ' + error.message);
+    }
+
+    process.stdout.write(
+      'SYNC_DATA_RESULT:' +
+      JSON.stringify(result) + '\n'
+    );
+  })();
+
+  continue;
+}
+
+
+
 if (command.command !== 'sync-products') continue;
 
 if (!productSyncEnabled) {
@@ -3791,12 +3874,16 @@ if (!productSyncEnabled) {
 
 // Automatically check Tally products every 60 seconds.
 // Cache comparisons decide whether a Supabase write is necessary.
+
 const PRODUCT_SYNC_INTERVAL_MS = 60 * 1000;
 
 setInterval(async () => {
-  if (!productSyncEnabled || productSyncInProgress) {
-  return;
-}
+  if (
+    !automaticDataSyncEnabled ||
+    productSyncInProgress
+  ) {
+    return;
+  }
 
   productSyncInProgress = true;
 
@@ -3804,11 +3891,11 @@ setInterval(async () => {
     const result = await syncProductsToSupabase();
 
     if (result.inserted > 0 || result.updated > 0) {
-  console.log(
-    '[PRODUCT AUTO SYNC] Products changed. ' +
-    `Added: ${result.inserted}, updated: ${result.updated}`
-  );
-}
+      console.log(
+        '[PRODUCT AUTO SYNC] Products changed. ' +
+        `Added: ${result.inserted}, updated: ${result.updated}`
+      );
+    }
   } catch (error) {
     console.error(
       '[PRODUCT AUTO SYNC ERROR]',
@@ -3819,10 +3906,13 @@ setInterval(async () => {
   }
 }, PRODUCT_SYNC_INTERVAL_MS);
 
+
 // Automatically check customer balances every 60 seconds.
 const CUSTOMER_BALANCE_SYNC_INTERVAL_MS = 60 * 1000;
 
 setInterval(() => {
+  if (!automaticDataSyncEnabled) return;
+
   syncCustomerBalancesToSupabase();
 }, CUSTOMER_BALANCE_SYNC_INTERVAL_MS);
 

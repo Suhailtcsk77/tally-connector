@@ -37,6 +37,8 @@ let tray = null;
 let bridgeProcess = null;
 
 let productSyncRunning = false;
+let manualSyncRunning = false;
+let automaticDataSyncEnabled = true;
 let productSyncEnabled = true;
 let syncProductsAfterSetup = false;
 let syncCustomersAfterSetup = false;
@@ -92,6 +94,44 @@ if (!gotTheLock) {
   );
 
 }
+
+
+const autoSyncSettingsFile = path.join(
+  app.getPath('userData'),
+  'auto-sync-settings.json'
+);
+
+function loadAutoSyncSetting() {
+  try {
+    if (!fs.existsSync(autoSyncSettingsFile)) {
+      return true;
+    }
+
+    const settings = JSON.parse(
+      fs.readFileSync(autoSyncSettingsFile, 'utf8')
+    );
+
+    return settings.enabled !== false;
+  } catch (error) {
+    console.error('[AUTO SYNC SETTINGS]', error.message);
+    return true;
+  }
+}
+
+function saveAutoSyncSetting(enabled) {
+  fs.mkdirSync(
+    path.dirname(autoSyncSettingsFile),
+    { recursive: true }
+  );
+
+  fs.writeFileSync(
+    autoSyncSettingsFile,
+    JSON.stringify({ enabled }, null, 2)
+  );
+}
+
+automaticDataSyncEnabled = loadAutoSyncSetting();
+
 
 
 // =================================
@@ -2032,6 +2072,43 @@ SALES_VOUCHER_TYPE=${salesVoucherType}
 
 );
 
+
+function requestManualSync() {
+  if (
+    manualSyncRunning ||
+    productSyncRunning ||
+    customerSyncRunning
+  ) {
+    return;
+  }
+
+  if (!bridgeProcess?.stdin?.writable) {
+    console.error('[MANUAL SYNC] Bridge not running.');
+    return;
+  }
+
+  manualSyncRunning = true;
+  updateMenu();
+
+  bridgeProcess.stdin.write(
+    JSON.stringify({ command: 'sync-data' }) + '\n',
+    error => {
+      if (error) {
+        manualSyncRunning = false;
+        updateMenu();
+
+        if (tray) {
+          tray.displayBalloon({
+            title: 'Tally Bridge',
+            content: 'Could not start sync: ' + error.message
+          });
+        }
+      }
+    }
+  );
+}
+
+
 function requestProductSync() {
   if (
     !bridgeProcess ||
@@ -2231,6 +2308,13 @@ function startBridge() {
 
     );
 
+    bridgeProcess.stdin.write(
+  JSON.stringify({
+    command: 'set-auto-data-sync',
+    enabled: automaticDataSyncEnabled
+  }) + '\n'
+);
+
     // Apply the current Product Sync ON/OFF setting
   // whenever the bridge process starts.
   bridgeProcess.stdin.write(
@@ -2295,6 +2379,61 @@ if (line.includes('REALTIME LISTENER IS READY')) {
 
     requestProductSync();
   }
+}
+
+
+if (line.startsWith('AUTO_SYNC_RESULT:')) {
+  try {
+    const result = JSON.parse(
+      line.slice('AUTO_SYNC_RESULT:'.length)
+    );
+
+    automaticDataSyncEnabled = result.enabled;
+    saveAutoSyncSetting(automaticDataSyncEnabled);
+    updateMenu();
+  } catch (error) {
+    console.error('[AUTO SYNC RESULT]', error.message);
+  }
+
+  continue;
+}
+
+if (line.startsWith('SYNC_DATA_RESULT:')) {
+  manualSyncRunning = false;
+  updateMenu();
+
+  try {
+    const result = JSON.parse(
+      line.slice('SYNC_DATA_RESULT:'.length)
+    );
+
+    const products = result.products || {};
+    const customers = result.customers || {};
+
+    const updatedProducts = Number(products.updated || 0);
+    const insertedProducts = Number(products.inserted || 0);
+    const updatedBalances = Number(customers.updated || 0);
+
+    const message = result.success
+      ? `Products updated: ${updatedProducts}\n` +
+        `Products added: ${insertedProducts}\n` +
+        `Customer balances updated: ${updatedBalances}`
+      : `Sync incomplete\n` +
+        String(result.errors?.join('; ') || 'Unknown error');
+
+    if (tray) {
+      tray.displayBalloon({
+        title: result.success
+          ? 'Tally Bridge - Sync Complete'
+          : 'Tally Bridge - Sync Incomplete',
+        content: message
+      });
+    }
+  } catch (error) {
+    console.error('[SYNC RESULT ERROR]', error.message);
+  }
+
+  continue;
 }
 
 
@@ -2433,6 +2572,10 @@ if (line.startsWith(customerPrefix)) {
       bridgeProcess =
         null;
 
+      manualSyncRunning = false;
+productSyncRunning = false;
+customerSyncRunning = false;
+
 
       updateMenu();
 
@@ -2473,6 +2616,10 @@ if (line.startsWith(customerPrefix)) {
 
       bridgeProcess =
         null;
+
+        manualSyncRunning = false;
+productSyncRunning = false;
+customerSyncRunning = false;
 
 
       updateMenu();
@@ -3462,11 +3609,52 @@ function updateMenu() {
   type: 'separator'
 },
 
+
 {
-  label: productSyncRunning ? 'Refreshing Products...' : 'Refresh Products',
-  enabled: activated && setupComplete && isRunning && !productSyncRunning,
-  click: requestProductSync
+  label: manualSyncRunning
+    ? 'Syncing Data...'
+    : 'Sync Data Now',
+
+  enabled:
+    activated &&
+    setupComplete &&
+    isRunning &&
+    !manualSyncRunning &&
+    !productSyncRunning &&
+    !customerSyncRunning,
+
+  click: requestManualSync
 },
+
+{
+  label: automaticDataSyncEnabled
+    ? 'Automatic Data Sync: ON'
+    : 'Automatic Data Sync: OFF',
+
+  enabled:
+    activated &&
+    setupComplete &&
+    isRunning,
+
+  click: () => {
+    if (!bridgeProcess?.stdin?.writable) return;
+
+    const nextEnabled = !automaticDataSyncEnabled;
+
+    bridgeProcess.stdin.write(
+      JSON.stringify({
+        command: 'set-auto-data-sync',
+        enabled: nextEnabled
+      }) + '\n',
+      error => {
+        if (error) {
+          console.error('[AUTO SYNC]', error.message);
+        }
+      }
+    );
+  }
+},
+
 
 
 {
