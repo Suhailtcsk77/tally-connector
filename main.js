@@ -1,11 +1,17 @@
+
+
 const {
   app,
   Tray,
   Menu,
   nativeImage,
   BrowserWindow,
-  ipcMain
+  ipcMain,
+  Notification,
+  screen
 } = require('electron');
+
+
 
 const path = require('path');
 const fs = require('fs');
@@ -38,6 +44,80 @@ let bridgeProcess = null;
 
 let productSyncRunning = false;
 let manualSyncRunning = false;
+
+let tallyConnectionNotificationInitialized = false;
+
+
+let tallyCompanyNotificationInitialized = false;
+
+
+
+const lastSyncFile = path.join(
+  app.getPath('userData'),
+  'last-sync.json'
+);
+
+let lastSyncedAt = null;
+
+try {
+  const saved = JSON.parse(
+    fs.readFileSync(lastSyncFile, 'utf8')
+  );
+
+  if (Number.isFinite(saved.timestamp)) {
+    lastSyncedAt = saved.timestamp;
+  }
+} catch (error) {
+  // No previous sync saved.
+}
+
+function saveLastSyncTime() {
+  lastSyncedAt = Date.now();
+
+  try {
+    fs.writeFileSync(
+      lastSyncFile,
+      JSON.stringify({ timestamp: lastSyncedAt })
+    );
+  } catch (error) {
+    console.error(
+      '[LAST SYNC SAVE ERROR]',
+      error.message
+    );
+  }
+
+  updateMenu();
+}
+
+function getLastSyncLabel() {
+  if (!lastSyncedAt) {
+    return 'Last synced: Never';
+  }
+
+  const minutes = Math.max(
+    0,
+    Math.floor((Date.now() - lastSyncedAt) / 60000)
+  );
+
+  if (minutes < 1) {
+    return 'Last synced: Just now';
+  }
+
+  if (minutes < 60) {
+    return `Last synced: ${minutes} min ago`;
+  }
+
+  const hours = Math.floor(minutes / 60);
+
+  if (hours < 24) {
+    return `Last synced: ${hours} hr ago`;
+  }
+
+  const days = Math.floor(hours / 24);
+
+  return `Last synced: ${days} day${days === 1 ? '' : 's'} ago`;
+}
+
 let automaticDataSyncEnabled = true;
 let productSyncEnabled = true;
 let syncProductsAfterSetup = false;
@@ -2073,6 +2153,225 @@ SALES_VOUCHER_TYPE=${salesVoucherType}
 );
 
 
+let snackbarWindow = null;
+
+
+
+
+function showSyncSnackbar(message, success = true, title = null) {
+
+  // Close previous snackbar
+  if (snackbarWindow && !snackbarWindow.isDestroyed()) {
+    snackbarWindow.close();
+  }
+
+  const { workArea } = screen.getPrimaryDisplay();
+
+  const width = 390;
+  const height = Math.min(
+  260,
+  Math.max(140, 110 + Math.ceil(String(message).length / 42) * 19)
+);
+
+  snackbarWindow = new BrowserWindow({
+    width,
+    height,
+    x: workArea.x + workArea.width - width - 20,
+    y: workArea.y + workArea.height - height - 20,
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    show: false,
+    resizable: false,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    focusable: false,
+    webPreferences: {
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true
+    }
+  });
+
+  const popup = snackbarWindow;
+
+  // Snackbar heading
+  const heading = title ||
+    (success ? '✓ Sync Successful' : '✕ Sync Failed');
+
+  // Light green for success, light red for errors
+  const background = success ? '#DCFCE7' : '#FEE2E2';
+  const borderColor = success ? '#86EFAC' : '#FCA5A5';
+  const textColor = success ? '#166534' : '#991B1B';
+  const iconBackground = success ? '#BBF7D0' : '#FECACA';
+  const accent = success ? '#16A34A' : '#DC2626';
+  const icon = success ? '✓' : '✕';
+
+  // Safely display dynamic text
+  const escapeHtml = (value) =>
+    String(value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+
+  const html = `
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <meta charset="UTF-8">
+
+      <style>
+        * {
+          box-sizing: border-box;
+        }
+
+        html, body {
+          margin: 0;
+          width: 100%;
+          height: 100%;
+          overflow: hidden;
+          background: transparent;
+          font-family: 'Segoe UI', Arial, sans-serif;
+        }
+
+        body {
+          padding: 8px;
+        }
+
+        .toast {
+          position: relative;
+          width: 100%;
+          height: 100%;
+          background: ${background};
+          border: 1px solid ${borderColor};
+          border-radius: 14px;
+          box-shadow: 0 8px 24px rgba(0,0,0,0.12);
+          overflow: hidden;
+          animation: slideIn 0.3s ease-out both;
+        }
+
+        
+.content {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 18px;
+}
+
+
+        .icon {
+          width: 42px;
+          height: 42px;
+          flex-shrink: 0;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          background: ${iconBackground};
+          color: ${textColor};
+          border-radius: 50%;
+          font-size: 23px;
+          font-weight: bold;
+        }
+
+        .text {
+          flex: 1;
+          min-width: 0;
+        }
+
+        .title {
+          color: ${textColor};
+          font-size: 15px;
+          font-weight: 700;
+          margin-bottom: 6px;
+          line-height: 1.3;
+        }
+
+        
+.message {
+  color: ${textColor};
+  font-size: 12.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  max-height: 155px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+
+        .progress {
+          position: absolute;
+          bottom: 0;
+          left: 0;
+          width: 100%;
+          height: 3px;
+          background: ${accent};
+          animation: countdown 5s linear forwards;
+        }
+
+        @keyframes slideIn {
+          from {
+            opacity: 0;
+            transform: translateX(25px);
+          }
+
+          to {
+            opacity: 1;
+            transform: translateX(0);
+          }
+        }
+
+        @keyframes countdown {
+          from { width: 100%; }
+          to { width: 0%; }
+        }
+      </style>
+    </head>
+
+    <body>
+      <div class="toast">
+        <div class="content">
+
+          <div class="icon">${escapeHtml(icon)}</div>
+
+          <div class="text">
+            <div class="title">${escapeHtml(heading)}</div>
+            <div class="message">${escapeHtml(message)}</div>
+          </div>
+
+        </div>
+
+        <div class="progress"></div>
+      </div>
+    </body>
+    </html>
+  `;
+
+  popup.loadURL(
+    'data:text/html;charset=utf-8,' +
+    encodeURIComponent(html)
+  );
+
+  popup.webContents.once('did-finish-load', () => {
+    if (!popup.isDestroyed()) {
+      popup.showInactive();
+    }
+  });
+
+  // Automatically close after 5 seconds
+  setTimeout(() => {
+    if (!popup.isDestroyed()) {
+      popup.close();
+    }
+  }, 5000);
+}
+
+
+
+
 function requestManualSync() {
   if (
     manualSyncRunning ||
@@ -2082,10 +2381,18 @@ function requestManualSync() {
     return;
   }
 
-  if (!bridgeProcess?.stdin?.writable) {
-    console.error('[MANUAL SYNC] Bridge not running.');
-    return;
-  }
+  
+if (!bridgeProcess?.stdin?.writable) {
+  console.error('[MANUAL SYNC] Bridge not running.');
+
+  showSyncSnackbar(
+    'Tally Bridge is not running. Please restart the bridge.',
+    false
+  );
+
+  return;
+}
+
 
   manualSyncRunning = true;
   updateMenu();
@@ -2096,6 +2403,13 @@ function requestManualSync() {
       if (error) {
         manualSyncRunning = false;
         updateMenu();
+
+    
+showSyncSnackbar(
+  'Could not start sync: ' + error.message,
+  false
+);
+
 
         if (tray) {
           tray.displayBalloon({
@@ -2398,6 +2712,137 @@ if (line.startsWith('AUTO_SYNC_RESULT:')) {
   continue;
 }
 
+
+if (line.startsWith('TALLY_COMPANY_STATUS:')) {
+  try {
+    const result = JSON.parse(
+      line.slice('TALLY_COMPANY_STATUS:'.length)
+    );
+
+
+if (!tallyCompanyNotificationInitialized) {
+  tallyCompanyNotificationInitialized = true;
+
+  if (result.status === 'correct') {
+    continue;
+  }
+}
+
+
+    if (result.status === 'wrong') {
+      showSyncSnackbar(
+        'Active company: ' +
+          (result.activeCompany || 'Unknown') + '\n' +
+        'Expected company: ' +
+          (result.expectedCompany || 'Not configured') +
+          '\nPlease switch to the correct company.',
+        false,
+        '✕ Wrong Tally Company'
+      );
+    }
+
+    if (result.status === 'correct') {
+      showSyncSnackbar(
+        'Connected to: ' + result.activeCompany,
+        true,
+        '✓ Correct Company Restored'
+      );
+    }
+
+  } catch (error) {
+    console.error(
+      '[TALLY COMPANY NOTIFICATION ERROR]',
+      error.message
+    );
+  }
+
+  continue;
+}
+
+
+if (line.startsWith('TALLY_CONNECTION_STATUS:')) {
+  try {
+    const result = JSON.parse(
+      line.slice('TALLY_CONNECTION_STATUS:'.length)
+    );
+
+    const connected = result.connected === true;
+
+    // On startup, show a warning only if disconnected.
+    if (!tallyConnectionNotificationInitialized) {
+      tallyConnectionNotificationInitialized = true;
+
+      if (!connected) {
+        showSyncSnackbar(
+          'Please open Tally and load your company.',
+          false,
+          '✕ Tally Disconnected'
+        );
+      }
+
+      continue;
+    }
+
+    if (connected) {
+      showSyncSnackbar(
+        'Connection restored. Tally Bridge is ready.\n' +
+        'Company: ' + (result.company || 'Connected'),
+        true,
+        '✓ Tally Reconnected'
+      );
+    } else {
+      showSyncSnackbar(
+        'Please open Tally and load your company.',
+        false,
+        '✕ Tally Disconnected'
+      );
+    }
+
+  } catch (error) {
+    console.error(
+      '[TALLY CONNECTION NOTIFICATION ERROR]',
+      error.message
+    );
+  }
+
+  continue;
+}
+
+
+
+
+
+if (line.startsWith('INVOICE_NOTIFICATION:')) {
+  try {
+    const result = JSON.parse(
+      line.slice('INVOICE_NOTIFICATION:'.length)
+    );
+
+    const orderNumber = result.orderNumber
+      ? `Order #${result.orderNumber}\n`
+      : '';
+
+    const message = result.success
+      ? `${orderNumber}Invoice generated successfully in Tally!`
+      : `${orderNumber}Invoice generation failed:\n${result.error || 'Unknown error'}`;
+
+    showSyncSnackbar(
+      message,
+      result.success === true
+    );
+
+  } catch (error) {
+    console.error(
+      '[INVOICE NOTIFICATION ERROR]',
+      error.message
+    );
+  }
+
+  continue;
+}
+
+
+
 if (line.startsWith('SYNC_DATA_RESULT:')) {
   manualSyncRunning = false;
   updateMenu();
@@ -2414,21 +2859,42 @@ if (line.startsWith('SYNC_DATA_RESULT:')) {
     const insertedProducts = Number(products.inserted || 0);
     const updatedBalances = Number(customers.updated || 0);
 
-    const message = result.success
-      ? `Products updated: ${updatedProducts}\n` +
-        `Products added: ${insertedProducts}\n` +
-        `Customer balances updated: ${updatedBalances}`
-      : `Sync incomplete\n` +
-        String(result.errors?.join('; ') || 'Unknown error');
+    
 
-    if (tray) {
-      tray.displayBalloon({
-        title: result.success
-          ? 'Tally Bridge - Sync Complete'
-          : 'Tally Bridge - Sync Incomplete',
-        content: message
-      });
-    }
+const totalProducts =
+  updatedProducts + insertedProducts;
+
+const message = result.success
+  ? (
+      totalProducts === 0 && updatedBalances === 0
+        ? 'All data is already up to date!'
+        : [
+            totalProducts > 0
+              ? `${totalProducts} products synced successfully`
+              : null,
+            updatedBalances > 0
+              ? `${updatedBalances} customer balances synced successfully`
+              : null
+          ].filter(Boolean).join('\n')
+    )
+  : 'Sync Failed:\n' +
+    (result.errors?.length
+      ? result.errors.join('\n')
+      : 'Unknown error occurred.');
+
+
+
+
+    
+
+showSyncSnackbar(message, result.success);
+
+
+if (result.success) {
+  saveLastSyncTime();
+}
+
+
   } catch (error) {
     console.error('[SYNC RESULT ERROR]', error.message);
   }
@@ -3626,6 +4092,13 @@ function updateMenu() {
   click: requestManualSync
 },
 
+
+{
+  label: getLastSyncLabel(),
+  enabled: false
+},
+
+
 {
   label: automaticDataSyncEnabled
     ? 'Automatic Data Sync: ON'
@@ -3657,47 +4130,6 @@ function updateMenu() {
 
 
 
-{
-  label: productSyncEnabled
-    ? 'Product Sync: ON'
-    : 'Product Sync: OFF',
-
-  enabled: activated && setupComplete && isRunning,
-
-  click: () => {
-    if (
-      !bridgeProcess ||
-      !bridgeProcess.stdin ||
-      !bridgeProcess.stdin.writable
-    ) {
-      console.error(
-        '[PRODUCT SYNC] Bridge is not running.'
-      );
-      return;
-    }
-
-    const nextEnabled = !productSyncEnabled;
-
-    bridgeProcess.stdin.write(
-      JSON.stringify({
-        command: 'set-product-sync',
-        enabled: nextEnabled
-      }) + '\n',
-      (error) => {
-        if (error) {
-          console.error(
-            '[PRODUCT SYNC] Could not change setting:',
-            error.message
-          );
-          return;
-        }
-
-        productSyncEnabled = nextEnabled;
-        updateMenu();
-      }
-    );
-  }
-},
 
 {
   type: 'separator'
@@ -3840,6 +4272,18 @@ app.whenReady().then(
     // Create tray
 
     createTray();
+
+  
+
+
+
+
+setInterval(() => {
+  if (tray && !tray.isDestroyed()) {
+    updateMenu();
+  }
+}, 60 * 1000);
+
 
   
 

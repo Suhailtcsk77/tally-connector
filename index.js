@@ -3872,6 +3872,146 @@ if (!productSyncEnabled) {
   }
 });
 
+
+ // =========================================
+ // TALLY CONNECTION MONITOR
+ // =========================================
+
+let lastTallyConnectionStatus = null;
+
+let lastTallyCompanyStatus = null;
+
+let tallyConnectionCheckRunning = false;
+
+const TALLY_CONNECTION_CHECK_MS = 15 * 1000;
+
+async function checkTallyConnection() {
+  if (tallyConnectionCheckRunning) return;
+
+  tallyConnectionCheckRunning = true;
+
+  try {
+    const xml = `
+<ENVELOPE>
+  <HEADER>
+    <VERSION>1</VERSION>
+    <TALLYREQUEST>Export</TALLYREQUEST>
+    <TYPE>Collection</TYPE>
+    <ID>CompanyInfo</ID>
+  </HEADER>
+  <BODY>
+    <DESC>
+      <STATICVARIABLES />
+      <TDL>
+        <TDLMESSAGE>
+          <OBJECT NAME="CurrentCompany">
+            <LOCALFORMULA>CurrentCompany:##SVCURRENTCOMPANY</LOCALFORMULA>
+          </OBJECT>
+          <COLLECTION NAME="CompanyInfo">
+            <OBJECTS>CurrentCompany</OBJECTS>
+          </COLLECTION>
+        </TDLMESSAGE>
+      </TDL>
+    </DESC>
+  </BODY>
+</ENVELOPE>`;
+
+    const response = await axios.post(
+      tallyUrl,
+      xml,
+      {
+        headers: {
+          'Content-Type': 'text/xml'
+        },
+        timeout: 5000
+      }
+    );
+
+    const responseXml = String(response.data || '');
+
+    const companyName = String(
+      getTagValue(responseXml, 'CURRENTCOMPANY') || ''
+    ).trim();
+
+    // A reachable Tally server without a loaded company
+    // is not considered ready.
+    if (!companyName) {
+      throw new Error('No Tally company is loaded.');
+    }
+
+
+// Check whether the active company matches
+// the company configured in Tally Bridge.
+
+const expectedCompany = String(
+  expectedTallyCompanyName || ''
+).trim();
+
+const companyMatches =
+  expectedCompany.length > 0 &&
+  companyName.toLowerCase() ===
+    expectedCompany.toLowerCase();
+
+const companyStatus = companyMatches
+  ? 'correct'
+  : 'wrong';
+
+// Notify only when the company status changes.
+if (lastTallyCompanyStatus !== companyStatus) {
+  console.log(
+    'TALLY_COMPANY_STATUS:' +
+    JSON.stringify({
+      status: companyStatus,
+      activeCompany: companyName,
+      expectedCompany: expectedCompany
+    })
+  );
+
+  lastTallyCompanyStatus = companyStatus;
+}
+
+
+    if (lastTallyConnectionStatus !== true) {
+      console.log(
+        'TALLY_CONNECTION_STATUS:' +
+        JSON.stringify({
+          connected: true,
+          company: companyName
+        })
+      );
+    }
+
+    lastTallyConnectionStatus = true;
+
+  } catch (error) {
+
+    lastTallyCompanyStatus = null;
+
+    if (lastTallyConnectionStatus !== false) {
+      console.log(
+        'TALLY_CONNECTION_STATUS:' +
+        JSON.stringify({
+          connected: false
+        })
+      );
+    }
+
+    lastTallyConnectionStatus = false;
+
+  } finally {
+    tallyConnectionCheckRunning = false;
+  }
+}
+
+// Check immediately, then every 15 seconds.
+checkTallyConnection();
+
+setInterval(
+  checkTallyConnection,
+  TALLY_CONNECTION_CHECK_MS
+);
+
+
 // Automatically check Tally products every 60 seconds.
 // Cache comparisons decide whether a Supabase write is necessary.
 
@@ -8638,6 +8778,10 @@ async function markInvoiceFailed(
 
         let currentOrderId = null;
 
+
+let currentOrderNumber = '';
+
+
       try {
 
         console.log('');
@@ -8731,6 +8875,10 @@ if (
 
 const order =
   invoiceData.order;
+
+
+currentOrderNumber = order.order_number || '';
+
 
 
 currentOrderId =
@@ -8853,6 +9001,18 @@ currentOrderId =
 
           console.error('');
 
+        
+console.log(
+  'INVOICE_NOTIFICATION:' +
+  JSON.stringify({
+    success: false,
+    orderNumber: order.order_number,
+    error:
+      'Invoice was created in Tally, but server confirmation failed. Do not generate it again until the status is checked.'
+  })
+);
+
+
           return;
 
         }
@@ -8871,6 +9031,16 @@ currentOrderId =
         console.log(
           'INVOICE PROCESS COMPLETED'
         );
+
+
+console.log(
+  'INVOICE_NOTIFICATION:' +
+  JSON.stringify({
+    success: true,
+    orderNumber: order.order_number
+  })
+);
+
 
         console.log(
           '=========================================='
@@ -8916,6 +9086,38 @@ currentOrderId =
           error?.message ||
           String(error) ||
           'Unknown invoice processing error.';
+        
+console.log(
+  'INVOICE_NOTIFICATION:' +
+  JSON.stringify({
+    success: false,
+    orderNumber: currentOrderNumber || '',
+    error: errorMessage
+  })
+);
+
+
+        
+console.log(
+  'INVOICE_NOTIFICATION:' +
+  JSON.stringify({
+    success: false,
+    orderNumber: currentOrderNumber,
+    error: errorMessage
+  })
+);
+
+
+        
+console.log(
+  'INVOICE_NOTIFICATION:' +
+  JSON.stringify({
+    success: false,
+    orderNumber: currentOrderNumber,
+    error: errorMessage
+  })
+);
+
 
 
         console.error(
@@ -9175,11 +9377,19 @@ function startInvoiceRealtimeListener() {
         '[BRIDGE] Company ID:',
         payload.new.company_id
       );
+    
 
+try {
+      
+const invoiceResult = await processPendingInvoice();
 
-      try {
+if (invoiceResult?.success === false) {
+  console.log(
+    '[INVOICE FAILURE DETECTED]',
+    invoiceResult.error
+  );
+}
 
-        await processPendingInvoice();
 
 
         console.log('');
