@@ -2760,6 +2760,39 @@ if (!tallyCompanyNotificationInitialized) {
 }
 
 
+if (line.startsWith('PRODUCT_AUTO_NOTIFICATION:')) {
+  try {
+    const result = JSON.parse(
+      line.slice('PRODUCT_AUTO_NOTIFICATION:'.length)
+    );
+
+    const total = Number(result.totalSynced || 0);
+    const stockErrors = Number(result.stockErrors || 0);
+
+    if (total > 0) {
+      showSyncSnackbar(
+        `${total} ${total === 1 ? 'product' : 'products'} synced successfully.` +
+        (stockErrors > 0
+          ? `\n${stockErrors} stock updates failed.`
+          : ''),
+        stockErrors === 0,
+        stockErrors > 0
+          ? 'Product Sync Incomplete'
+          : 'Product Sync Successful'
+      );
+    }
+
+  } catch (error) {
+    console.error(
+      '[PRODUCT NOTIFICATION ERROR]',
+      error.message
+    );
+  }
+
+  continue;
+}
+
+
 if (line.startsWith('TALLY_CONNECTION_STATUS:')) {
   try {
     const result = JSON.parse(
@@ -2861,8 +2894,7 @@ if (line.startsWith('SYNC_DATA_RESULT:')) {
 
     
 
-const totalProducts =
-  updatedProducts + insertedProducts;
+const totalProducts = Number(products.totalSynced || 0);
 
 const message = result.success
   ? (

@@ -2818,6 +2818,7 @@ if (
 let inserted = 0;
 let updated = 0;
 let unchanged = 0;
+const syncedProductKeys = new Set();
 
 if (!createdInitialProductBaseline) {
 
@@ -2855,6 +2856,7 @@ const supabaseId =
 
 if (saveResult.action === 'inserted') {
   inserted++;
+  syncedProductKeys.add(productKey);
 
   console.log(
     `[PRODUCT SYNC] NEW PRODUCT ADDED | ` +
@@ -2865,6 +2867,7 @@ if (saveResult.action === 'inserted') {
 
 } else if (saveResult.action === 'updated') {
   updated++;
+  syncedProductKeys.add(productKey);
 
   console.log(
     `[PRODUCT SYNC] PRODUCT UPDATED | ` +
@@ -2996,7 +2999,8 @@ if (retryAfter) {
         }
 
         if (result.action === 'stock_updated') {
-          stockUpdated++;
+  stockUpdated++;
+  syncedProductKeys.add(item.product_key);
         } else {
           stockUnchanged++;
         }
@@ -3075,7 +3079,16 @@ companyCache.__initialBaselineComplete = true;
   );
 }
 
-  return { inserted, updated, unchanged };
+  
+return {
+  inserted,
+  updated,
+  unchanged,
+  stockUpdated,
+  stockErrors,
+  totalSynced: syncedProductKeys.size
+};
+
 }
 
 
@@ -4030,12 +4043,20 @@ setInterval(async () => {
   try {
     const result = await syncProductsToSupabase();
 
-    if (result.inserted > 0 || result.updated > 0) {
-      console.log(
-        '[PRODUCT AUTO SYNC] Products changed. ' +
-        `Added: ${result.inserted}, updated: ${result.updated}`
-      );
-    }
+    
+if (result.totalSynced > 0) {
+  console.log(
+    'PRODUCT_AUTO_NOTIFICATION:' +
+    JSON.stringify({
+      totalSynced: result.totalSynced,
+      inserted: result.inserted,
+      updated: result.updated,
+      stockUpdated: result.stockUpdated,
+      stockErrors: result.stockErrors
+    })
+  );
+}
+
   } catch (error) {
     console.error(
       '[PRODUCT AUTO SYNC ERROR]',
