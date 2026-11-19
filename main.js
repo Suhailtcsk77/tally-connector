@@ -2876,6 +2876,7 @@ if (line.startsWith('INVOICE_NOTIFICATION:')) {
 
 
 
+
 if (line.startsWith('SYNC_DATA_RESULT:')) {
   manualSyncRunning = false;
   updateMenu();
@@ -2888,44 +2889,56 @@ if (line.startsWith('SYNC_DATA_RESULT:')) {
     const products = result.products || {};
     const customers = result.customers || {};
 
-    const updatedProducts = Number(products.updated || 0);
-    const insertedProducts = Number(products.inserted || 0);
-    const updatedBalances = Number(customers.updated || 0);
+    const totalProducts = Number(
+      products.totalSynced || 0
+    );
 
-    
+    const updatedBalances = Number(
+      customers.updated || 0
+    );
 
-const totalProducts = Number(products.totalSynced || 0);
+    const skippedCustomers = Number(
+      customers.skipped || 0
+    );
 
-const message = result.success
-  ? (
-      totalProducts === 0 && updatedBalances === 0
-        ? 'All data is already up to date!'
-        : [
-            totalProducts > 0
-              ? `${totalProducts} products synced successfully`
-              : null,
-            updatedBalances > 0
-              ? `${updatedBalances} customer balances synced successfully`
-              : null
-          ].filter(Boolean).join('\n')
-    )
-  : 'Sync Failed:\n' +
-    (result.errors?.length
-      ? result.errors.join('\n')
-      : 'Unknown error occurred.');
+    const messages = [];
 
+    if (totalProducts > 0) {
+      messages.push(
+        `${totalProducts} products synced successfully`
+      );
+    }
 
+    if (updatedBalances > 0) {
+      messages.push(
+        `${updatedBalances} customer balances synced successfully`
+      );
+    }
 
+    if (skippedCustomers > 0) {
+      messages.push(
+        `${skippedCustomers} customers skipped (not in Order Flow)`
+      );
+    }
 
-    
+    const message = result.success
+      ? (
+          messages.length > 0
+            ? messages.join('\n')
+            : 'All data is already up to date!'
+        )
+      : 'Sync Failed:\n' +
+        (
+          result.errors?.length
+            ? result.errors.join('\n')
+            : 'Unknown error occurred.'
+        );
 
-showSyncSnackbar(message, result.success);
+    showSyncSnackbar(message, result.success);
 
-
-if (result.success) {
-  saveLastSyncTime();
-}
-
+    if (result.success) {
+      saveLastSyncTime();
+    }
 
   } catch (error) {
     console.error('[SYNC RESULT ERROR]', error.message);
@@ -2933,6 +2946,7 @@ if (result.success) {
 
   continue;
 }
+
 
 
 const customerPrefix = 'CUSTOMER_SYNC_RESULT:';

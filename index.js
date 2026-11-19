@@ -2818,6 +2818,7 @@ if (
 let inserted = 0;
 let updated = 0;
 let unchanged = 0;
+
 const syncedProductKeys = new Set();
 
 if (!createdInitialProductBaseline) {
@@ -3553,20 +3554,23 @@ async function syncCustomerBalancesToSupabase() {
         .replace(/\s+/g, ' ')
         .toLowerCase();
 
-    // Never sync an ambiguous duplicate Tally ledger name.
-    const counts = new Map();
+   
+// Never sync an ambiguous duplicate Tally ledger name.
+const counts = new Map();
 
-    for (const customer of customers) {
-      const key = normalize(customer.customer_name);
-      counts.set(key, (counts.get(key) || 0) + 1);
-    }
+for (const customer of customers) {
+  const key = normalize(customer.customer_name);
+  counts.set(key, (counts.get(key) || 0) + 1);
+}
 
-    let updated = 0;
-    let unchanged = 0;
+let updated = 0;
+let unchanged = 0;
+let skipped = 0;
 
-    for (const customer of customers) {
-      const key = normalize(customer.customer_name);
-      const balance = Number(customer.balance);
+for (const customer of customers) {
+  const key = normalize(customer.customer_name);
+  const balance = Number(customer.balance);
+
 
       if (
         !key ||
@@ -3589,23 +3593,52 @@ async function syncCustomerBalancesToSupabase() {
         continue;
       }
 
-      // Only changed or uncached balances reach Supabase.
-      const response = await axios.post(
-        `${supabaseUrl.replace(/\/+$/, '')}/functions/v1/tally-bridge-customer-balances`,
-        {
-          bridge_secret: bridgeSecret,
-          customer_name: customer.customer_name,
-          tally_balance: balance
-        },
-        {
-          headers: {
-            'Content-Type': 'application/json',
-            apikey: supabaseKey,
-            Authorization: `Bearer ${supabaseKey}`
-          },
-          timeout: 60000
-        }
-      );
+     
+// Only changed or uncached balances reach Supabase.
+let response;
+
+try {
+  response = await axios.post(
+    `${supabaseUrl.replace(/\/+$/, '')}/functions/v1/tally-bridge-customer-balances`,
+    {
+      bridge_secret: bridgeSecret,
+      customer_name: customer.customer_name,
+      tally_balance: balance
+    },
+    {
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: supabaseKey,
+        Authorization: `Bearer ${supabaseKey}`
+      },
+      timeout: 60000
+    }
+  );
+
+} catch (error) {
+  const status = error.response?.status;
+  const message = error.response?.data?.error;
+
+  // Skip customers that do not exist in Supabase.
+  if (
+    status === 409 &&
+    message === 'Customer not found'
+  ) {
+    skipped++;
+
+    console.log(
+      '[CUSTOMER BALANCE SYNC] Skipped:',
+      customer.customer_name,
+      '- Customer not found in Order Flow'
+    );
+
+    continue;
+  }
+
+  // Report actual sync errors.
+  throw error;
+}
+
 
       if (response.data?.success !== true) {
         throw new Error(
@@ -3634,10 +3667,11 @@ async function syncCustomerBalancesToSupabase() {
     }
 
     console.log(
-      `[CUSTOMER BALANCE SYNC] Updated: ${updated}, ` +
-      `unchanged: ${unchanged}`
-    );
-    return { updated, unchanged };
+  `[CUSTOMER BALANCE SYNC] Updated: ${updated}, ` +
+  `unchanged: ${unchanged}, skipped: ${skipped}`
+);
+
+return { updated, unchanged, skipped };
 
   
 } catch (error) {
@@ -4068,14 +4102,30 @@ if (result.totalSynced > 0) {
 }, PRODUCT_SYNC_INTERVAL_MS);
 
 
+
 // Automatically check customer balances every 60 seconds.
 const CUSTOMER_BALANCE_SYNC_INTERVAL_MS = 60 * 1000;
 
-setInterval(() => {
-  if (!automaticDataSyncEnabled) return;
+setInterval(async () => {
+  if (
+    !automaticDataSyncEnabled ||
+    customerBalanceSyncInProgress
+  ) {
+    return;
+  }
 
-  syncCustomerBalancesToSupabase();
+  try {
+    await syncCustomerBalancesToSupabase();
+
+  } catch (error) {
+    console.error(
+      '[CUSTOMER BALANCE AUTO SYNC ERROR]',
+      error.response?.data?.error || error.message
+    );
+  }
+
 }, CUSTOMER_BALANCE_SYNC_INTERVAL_MS);
+
 
 
  // Record the initial product baseline immediately when
