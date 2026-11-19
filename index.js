@@ -2557,7 +2557,7 @@ const product = {
   closing_stock: closingStock,
 
   // Tally "Under" -> Supabase category
-
+category: getTagValue(itemXml, 'PARENT') || null,
   // Tally "Category" -> Supabase brand
   brand: getTagValue(itemXml, 'CATEGORY') || null,
 
