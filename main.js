@@ -15,6 +15,7 @@ const {
 
 const path = require('path');
 const fs = require('fs');
+const dotenv = require('dotenv');
 const { spawn } = require('child_process');
 
 
@@ -266,6 +267,153 @@ function getEnvPath() {
     getBridgeDirectory(),
     '.env'
   );
+
+}
+
+// =================================
+// TAX INVOICE SETTINGS
+// =================================
+
+function getTaxInvoiceSettings() {
+
+  try {
+
+    const envPath = getEnvPath();
+
+    if (!fs.existsSync(envPath)) {
+      return {
+        available: false,
+        enabled: false
+      };
+    }
+
+    const config = dotenv.parse(
+      fs.readFileSync(envPath)
+    );
+
+    return {
+      available:
+        String(
+          config.DUAL_COMPANY_INVOICE || 'false'
+        ).trim().toLowerCase() === 'true',
+
+      enabled:
+        String(
+          config.GENERATE_TAX_INVOICE || 'false'
+        ).trim().toLowerCase() === 'true'
+    };
+
+  } catch (error) {
+
+    console.error(
+      '[TAX INVOICE SETTINGS]',
+      error.message
+    );
+
+    return {
+      available: false,
+      enabled: false
+    };
+
+  }
+
+}
+
+
+function setTaxInvoiceEnabled(enabled) {
+
+  const envPath = getEnvPath();
+
+  let content = fs.readFileSync(
+    envPath,
+    'utf8'
+  );
+
+  const setting =
+    `GENERATE_TAX_INVOICE=${enabled}`;
+
+  const pattern =
+    /^[ \t]*(?:export[ \t]+)?GENERATE_TAX_INVOICE[ \t]*=.*$/gm;
+
+  if (pattern.test(content)) {
+
+    content = content.replace(
+      pattern,
+      setting
+    );
+
+  } else {
+
+    content =
+      content.trimEnd() +
+      '\n' +
+      setting +
+      '\n';
+
+  }
+
+  const tempPath = envPath + '.tax-settings.tmp';
+
+  fs.writeFileSync(
+    tempPath,
+    content,
+    'utf8'
+  );
+
+  fs.renameSync(
+    tempPath,
+    envPath
+  );
+
+}
+
+function toggleTaxInvoiceGeneration() {
+
+  try {
+
+    const settings =
+      getTaxInvoiceSettings();
+
+    if (!settings.available) {
+      return;
+    }
+
+    const nextEnabled =
+      !settings.enabled;
+
+    setTaxInvoiceEnabled(nextEnabled);
+
+    updateMenu();
+
+    console.log(
+      '[TAX INVOICE]',
+      nextEnabled ? 'Enabled' : 'Disabled'
+    );
+
+    showSyncSnackbar(
+      nextEnabled
+        ? 'Estimate and tax invoices will be generated.'
+        : 'Only estimate invoices will be generated.',
+      true,
+      nextEnabled
+        ? 'Tax Invoice Enabled'
+        : 'Tax Invoice Disabled'
+    );
+
+  } catch (error) {
+
+    console.error(
+      '[TAX INVOICE ERROR]',
+      error.message
+    );
+
+    showSyncSnackbar(
+      'Could not update tax invoice setting: ' +
+      error.message,
+      false
+    );
+
+  }
 
 }
 
@@ -3880,6 +4028,9 @@ function updateMenu() {
   const setupComplete =
     isTallySetupComplete();
 
+  const taxInvoiceSettings =
+  getTaxInvoiceSettings();
+
 
   const contextMenu =
     Menu.buildFromTemplate([
@@ -4294,6 +4445,22 @@ function updateMenu() {
       }
     );
   }
+},
+
+{
+  label: taxInvoiceSettings.enabled
+    ? 'Generate Tax Invoice: ON'
+    : 'Generate Tax Invoice: OFF',
+
+  visible:
+    taxInvoiceSettings.available,
+
+  enabled:
+    activated &&
+    setupComplete &&
+    isRunning,
+
+  click: toggleTaxInvoiceGeneration
 },
 
 

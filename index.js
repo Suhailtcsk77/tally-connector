@@ -130,6 +130,11 @@ const envPath =
     'customer_sync_state.json'
   );
 
+  const invoiceCreationStateFile = path.join(
+  appDataDirectory,
+  'invoice_creation_state.json'
+);
+
 
 // =================================
 // LOAD ENVIRONMENT
@@ -250,6 +255,35 @@ const setupGstEnabled =
   String(
     process.env.GST_ENABLED || 'false'
   ).toLowerCase() === 'true';
+
+// =================================
+// DUAL COMPANY INVOICE CONFIGURATION
+// =================================
+
+const dualCompanyInvoice =
+  String(
+    process.env.DUAL_COMPANY_INVOICE || 'false'
+  ).trim().toLowerCase() === 'true';
+
+const estimateCompanyName =
+  String(
+    process.env.ESTIMATE_COMPANY_NAME || ''
+  ).trim();
+
+const taxCompanyName =
+  String(
+    process.env.TAX_COMPANY_NAME || ''
+  ).trim();
+
+const taxSalesLedger =
+  String(
+    process.env.TAX_SALES_LEDGER || 'Sales'
+  ).trim();
+
+const taxSalesVoucherType =
+  String(
+    process.env.TAX_SALES_VOUCHER_TYPE || ''
+  ).trim();
 
 
 const tallyCompanyGstEnabled =
@@ -2156,6 +2190,9 @@ async function getProductSyncStockGroupGstRates() {
   <BODY>
     <DESC>
       <STATICVARIABLES>
+      ${companyName ? `
+  <SVCURRENTCOMPANY>${escapeXml(companyName)}</SVCURRENTCOMPANY>
+` : ''}
         <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
       </STATICVARIABLES>
       <TDL>
@@ -6824,7 +6861,10 @@ function buildGSTLedgerEntries(
     // GET GST RATES FROM TALLY PRODUCTS
     // =================================
 
-    async function getTallyProductGSTRates(voucherDate){
+    async function getTallyProductGSTRates(
+  voucherDate,
+  companyName = ''
+) {
 
       console.log('');
 
@@ -6871,6 +6911,10 @@ function buildGSTLedgerEntries(
     <DESC>
 
       <STATICVARIABLES>
+
+      ${companyName ? `
+  <SVCURRENTCOMPANY>${escapeXml(companyName)}</SVCURRENTCOMPANY>
+` : ''}
 
         <SVEXPORTFORMAT>
           $$SysName:XML
@@ -6999,7 +7043,7 @@ function buildGSTLedgerEntries(
 
 try {
   stockGroupGstRates =
-    await getProductSyncStockGroupGstRates();
+  await getProductSyncStockGroupGstRates(companyName);
 
   console.log(
     '[GST] Stock Group rates:',
@@ -7621,8 +7665,11 @@ const grossTotal = getLineItemTotal(item);
       // Use the GST setting selected
       // in the Tally Bridge Setup window.
 
-      const gstEnabled =
-        setupGstEnabled;
+      const companyName =
+  options.companyName || '';
+
+const gstEnabled =
+  options.gstEnabled ?? setupGstEnabled;
 
 
       console.log(
@@ -7639,7 +7686,20 @@ const grossTotal = getLineItemTotal(item);
       ) {
 
         productGSTRates =
-          await getTallyProductGSTRates(voucherDate);
+  await getTallyProductGSTRates(
+    voucherDate,
+    companyName
+  );
+
+if (
+  options.companyName &&
+  Object.keys(productGSTRates).length === 0
+) {
+  throw new Error(
+    'Could not fetch GST rates from ' +
+    companyName
+  );
+}
 
       }
 
@@ -7727,6 +7787,7 @@ const grossTotal = getLineItemTotal(item);
       }
 
       const salesVoucherType =
+  options.forcedVoucherType ||
   await getSalesVoucherType();
 
   const isPosVoucher =
@@ -8178,11 +8239,15 @@ console.log(
 
       <STATICVARIABLES>
 
-        <SVEXPORTFORMAT>
-          $$SysName:XML
-        </SVEXPORTFORMAT>
+  ${companyName ? `
+    <SVCURRENTCOMPANY>${escapeXml(companyName)}</SVCURRENTCOMPANY>
+  ` : ''}
 
-      </STATICVARIABLES>
+  <SVEXPORTFORMAT>
+    $$SysName:XML
+  </SVEXPORTFORMAT>
+
+</STATICVARIABLES>
 
     </DESC>
 
@@ -8911,6 +8976,50 @@ async function markInvoiceFailed(
 
     }
 
+    function getInvoiceCreationState() {
+
+  if (!fs.existsSync(invoiceCreationStateFile)) {
+    return {};
+  }
+
+  return JSON.parse(
+    fs.readFileSync(
+      invoiceCreationStateFile,
+      'utf8'
+    )
+  );
+}
+
+
+function saveInvoiceCreationState(state) {
+
+  const tempFile =
+    invoiceCreationStateFile + '.tmp';
+
+  fs.writeFileSync(
+    tempFile,
+    JSON.stringify(state, null, 2),
+    'utf8'
+  );
+
+  fs.renameSync(
+    tempFile,
+    invoiceCreationStateFile
+  );
+}
+
+
+function isTaxInvoiceEnabled() {
+
+  const config = dotenv.parse(
+    fs.readFileSync(envPath)
+  );
+
+  return String(
+    config.GENERATE_TAX_INVOICE || 'false'
+  ).trim().toLowerCase() === 'true';
+
+}
     // =================================
     // PROCESS ONE PENDING INVOICE
     // =================================
@@ -9062,11 +9171,184 @@ currentOrderId =
         // -------------------------------
         // GENERATE IN TALLY
         // -------------------------------
+let tallyResult;
 
-        const tallyResult =
-          await generateInvoiceInTally(
-            invoiceData
-          );
+if (dualCompanyInvoice) {
+
+  const generateTaxInvoice =
+    isTaxInvoiceEnabled();
+
+  // =================================
+  // VALIDATE CONFIGURATION
+  // =================================
+
+  if (!estimateCompanyName) {
+    throw new Error(
+      'Estimate company name is missing.'
+    );
+  }
+
+  if (generateTaxInvoice) {
+
+    if (
+      !taxCompanyName ||
+      estimateCompanyName.toLowerCase() ===
+        taxCompanyName.toLowerCase()
+    ) {
+      throw new Error(
+        'Invalid tax company configuration.'
+      );
+    }
+
+    if (
+      !['B2B', 'B2C'].includes(taxSalesVoucherType)
+    ) {
+      throw new Error(
+        'Select B2B or B2C voucher type.'
+      );
+    }
+
+  }
+
+  // =================================
+  // LOAD EXISTING INVOICE STATUS
+  // =================================
+
+  const state = getInvoiceCreationState();
+
+  const orderKey = JSON.stringify([
+    tallyCompanyId,
+    order.id
+  ]);
+
+  if (!state[orderKey]) {
+    state[orderKey] = {
+      orderNumber: order.order_number,
+      companies: {}
+    };
+  }
+
+  const orderState = state[orderKey];
+
+  const estimateKey =
+    estimateCompanyName.toLowerCase();
+
+  const taxKey =
+    taxCompanyName.toLowerCase();
+
+  // =================================
+  // CREATE ESTIMATE INVOICE
+  // =================================
+
+  if (!orderState.companies[estimateKey]?.created) {
+
+    const estimateResult =
+      await generateInvoiceInTally(
+        invoiceData,
+        {
+          companyName: estimateCompanyName,
+          gstEnabled: false,
+          skipSplitByTaxRate: true
+        }
+      );
+
+    if (!estimateResult.success) {
+      throw new Error(
+        'Estimate invoice failed: ' +
+        estimateResult.error
+      );
+    }
+
+    // Save immediately after successful creation
+    orderState.companies[estimateKey] = {
+      created: true,
+      createdAt: new Date().toISOString()
+    };
+
+    saveInvoiceCreationState(state);
+
+    console.log(
+      '[INVOICE] Estimate invoice created successfully.'
+    );
+
+  } else {
+
+    console.log(
+      '[INVOICE] Estimate invoice already exists. Skipping.'
+    );
+
+  }
+
+  // =================================
+  // CREATE TAX INVOICE ONLY IF ENABLED
+  // =================================
+
+  if (generateTaxInvoice) {
+
+    if (!orderState.companies[taxKey]?.created) {
+
+      const taxResult =
+        await generateInvoiceInTally(
+          invoiceData,
+          {
+            companyName: taxCompanyName,
+            gstEnabled: true,
+            forcedSalesLedger: taxSalesLedger,
+            forcedVoucherType: taxSalesVoucherType,
+            skipSplitByTaxRate: true
+          }
+        );
+
+      if (!taxResult.success) {
+        throw new Error(
+          'Estimate invoice already created. ' +
+          'Tax invoice failed: ' +
+          taxResult.error
+        );
+      }
+
+      // Save tax invoice success
+      orderState.companies[taxKey] = {
+        created: true,
+        voucherType: taxSalesVoucherType,
+        createdAt: new Date().toISOString()
+      };
+
+      saveInvoiceCreationState(state);
+
+      console.log(
+        '[INVOICE] Tax invoice created successfully.'
+      );
+
+    } else {
+
+      console.log(
+        '[INVOICE] Tax invoice already exists. Skipping.'
+      );
+
+    }
+
+  } else {
+
+    console.log(
+      '[INVOICE] Tax invoice generation disabled.'
+    );
+
+  }
+
+  tallyResult = {
+    success: true,
+    order_id: order.id,
+    order_number: order.order_number
+  };
+
+} else {
+
+  // Existing single company logic
+  tallyResult =
+    await generateInvoiceInTally(invoiceData);
+
+}
 
 
         if (
