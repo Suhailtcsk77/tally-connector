@@ -214,6 +214,46 @@ function saveAutoSyncSetting(enabled) {
 
 automaticDataSyncEnabled = loadAutoSyncSetting();
 
+// =================================
+// AUTOMATIC BILL PRINT SETTINGS
+// =================================
+
+function getPrintBillSettingsFile() {
+  return path.join(
+    getBridgeDirectory(),
+    'print-bill-settings.json'
+  );
+}
+
+function loadPrintBillSetting() {
+  try {
+    const settings = JSON.parse(
+      fs.readFileSync(
+        getPrintBillSettingsFile(),
+        'utf8'
+      )
+    );
+
+    return settings.enabled === true;
+
+  } catch (error) {
+    return false;
+  }
+}
+
+function savePrintBillSetting(enabled) {
+
+  const file = getPrintBillSettingsFile();
+
+  fs.writeFileSync(
+    file + '.tmp',
+    JSON.stringify({ enabled }, null, 2),
+    'utf8'
+  );
+
+  fs.renameSync(file + '.tmp', file);
+}
+
 
 
 // =================================
@@ -3980,6 +4020,42 @@ function updateMenu() {
 
       },
 
+      {
+  label: 'Print Bill',
+
+  type: 'checkbox',
+
+  checked: loadPrintBillSetting(),
+
+  enabled: activated && setupComplete,
+
+  click: (menuItem) => {
+
+    try {
+
+      savePrintBillSetting(
+        menuItem.checked
+      );
+
+      console.log(
+        '[PRINT BILL]',
+        menuItem.checked
+          ? 'Enabled'
+          : 'Disabled'
+      );
+
+    } catch (error) {
+
+      console.error(
+        '[PRINT SETTINGS ERROR]',
+        error.message
+      );
+
+    }
+
+    updateMenu();
+  }
+},
       
 {
   label: 'Sales Ledger',

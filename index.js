@@ -7716,6 +7716,95 @@ async function fetchBillReferenceVoucher(
     );
 }
 
+// =================================
+// CHECK AUTOMATIC PRINT SETTING
+// =================================
+
+function isAutomaticBillPrintEnabled() {
+
+  try {
+
+    const file = path.join(
+      appDataDirectory,
+      'print-bill-settings.json'
+    );
+
+    const settings = JSON.parse(
+      fs.readFileSync(file, 'utf8')
+    );
+
+    return settings.enabled === true;
+
+  } catch (error) {
+
+    return false;
+
+  }
+}
+
+async function requestAutomaticBillPrint(masterId) {
+
+  try {
+
+    if (!isAutomaticBillPrintEnabled()) {
+      return false;
+    }
+
+    const id = String(masterId || '').trim();
+
+    if (!/^[1-9]\d*$/.test(id)) {
+      throw new Error('Invalid voucher Master ID');
+    }
+
+    const folder = 'C:\\Users\\Public\\TallyBridge';
+
+    fs.mkdirSync(folder, { recursive: true });
+
+    const requestFile = path.join(
+      folder,
+      'print-request.txt'
+    );
+
+    const deadline = Date.now() + 30000;
+
+    // Wait until Tally consumes the previous request.
+    while (
+      fs.existsSync(requestFile) &&
+      fs.readFileSync(requestFile, 'utf8').trim()
+    ) {
+
+      if (Date.now() >= deadline) {
+        throw new Error('Previous print request is pending');
+      }
+
+      await new Promise(resolve =>
+        setTimeout(resolve, 500)
+      );
+    }
+
+    await assertActiveCompanyMatchesEnv();
+
+    fs.writeFileSync(requestFile, id, 'utf8');
+
+    console.log(
+      '[PRINT BILL] Request sent for Master ID:',
+      id
+    );
+
+    return true;
+
+  } catch (error) {
+
+    console.error(
+      '[PRINT BILL ERROR]',
+      error.message
+    );
+
+    return false;
+
+  }
+
+}
 
 async function completeBillReference(
   file,
@@ -7881,10 +7970,22 @@ async function completeBillReference(
     );
   }
 
-  state.completed = true;
-  state.number = number;
+  const shouldPrint =
+  state.completed !== true;
 
-  saveBillReferenceState(file, state);
+state.completed = true;
+state.number = number;
+
+saveBillReferenceState(file, state);
+
+// AUTOMATIC BILL PRINTING
+if (shouldPrint) {
+
+  await requestAutomaticBillPrint(
+    state.masterId
+  );
+
+}
 
   console.log(
     '[BILL REFERENCE] Verified:',

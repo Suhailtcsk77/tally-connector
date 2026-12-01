@@ -1,0 +1,89 @@
+[Variable: BridgeVoucherID]
+
+    Type : String
+
+
+[System: Variable]
+
+    BridgeVoucherID : ""
+
+
+[System: Formula]
+
+    BridgeObjectID : "ID:" + ##BridgeVoucherID
+
+
+[#Menu: Gateway of Tally]
+
+    Add : Item : "Bridge Timer Test" : Call : BridgeStartTimer
+
+
+[System: Event]
+
+    BridgePrintTimer : TIMER : TRUE : CALL : BridgeTimerTest
+
+    BridgeAutoStart : Load Company : TRUE : CALL : BridgeStartTimer
+
+    BridgeAutoStop : Close Company : TRUE : STOP TIMER : BridgePrintTimer
+
+
+[Function: BridgeStartTimer]
+
+    10 : START TIMER : BridgePrintTimer : 3
+
+
+[Function: BridgeTimerTest]
+
+    Variable : RequestValue : String
+
+    10 : OPEN FILE : "C:/Users/Public/TallyBridge/print-request.txt" : Text : Read
+
+    20 : SET : RequestValue : $$FileRead
+
+    30 : CLOSE FILE
+
+    40 : IF : $$Number:##RequestValue > 0
+
+    50 : STOP TIMER : BridgePrintTimer
+
+    60 : SET : BridgeVoucherID : ##RequestValue
+
+    70 : OPEN FILE : "C:/Users/Public/TallyBridge/print-request.txt" : Text : Write
+
+    80 : TRUNCATE FILE
+
+    90 : CLOSE FILE
+
+    100 : CALL : BridgePrintInvoice
+
+    110 : START TIMER : BridgePrintTimer : 3
+
+    120 : END IF
+
+
+[Function: BridgePrintInvoice]
+
+    Object : Voucher : @@BridgeObjectID
+
+    10 : IF : $MasterID = $$Number:##BridgeVoucherID
+
+    20 : SET : SVPreview : No
+
+    30 : PRINT : BridgeNativeInvoice : Yes
+
+    40 : ELSE
+
+    50 : MSG BOX : "Bridge Print" : "Invoice not found"
+
+    60 : END IF
+
+
+[Report: BridgeNativeInvoice]
+
+    Use : Printed Invoice
+
+    Object : Voucher : @@BridgeObjectID
+
+    Variable : SVVoucherType
+
+    Set : SVVoucherType : $VoucherTypeName
