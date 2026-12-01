@@ -130,10 +130,6 @@ const envPath =
     'customer_sync_state.json'
   );
 
-  const invoiceCreationStateFile = path.join(
-  appDataDirectory,
-  'invoice_creation_state.json'
-);
 
 
 // =================================
@@ -256,34 +252,7 @@ const setupGstEnabled =
     process.env.GST_ENABLED || 'false'
   ).toLowerCase() === 'true';
 
-// =================================
-// DUAL COMPANY INVOICE CONFIGURATION
-// =================================
 
-const dualCompanyInvoice =
-  String(
-    process.env.DUAL_COMPANY_INVOICE || 'false'
-  ).trim().toLowerCase() === 'true';
-
-const estimateCompanyName =
-  String(
-    process.env.ESTIMATE_COMPANY_NAME || ''
-  ).trim();
-
-const taxCompanyName =
-  String(
-    process.env.TAX_COMPANY_NAME || ''
-  ).trim();
-
-const taxSalesLedger =
-  String(
-    process.env.TAX_SALES_LEDGER || 'Sales'
-  ).trim();
-
-const taxSalesVoucherType =
-  String(
-    process.env.TAX_SALES_VOUCHER_TYPE || ''
-  ).trim();
 
 
 const tallyCompanyGstEnabled =
@@ -2190,9 +2159,7 @@ async function getProductSyncStockGroupGstRates() {
   <BODY>
     <DESC>
       <STATICVARIABLES>
-      ${companyName ? `
-  <SVCURRENTCOMPANY>${escapeXml(companyName)}</SVCURRENTCOMPANY>
-` : ''}
+   
         <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
       </STATICVARIABLES>
       <TDL>
@@ -6861,10 +6828,7 @@ function buildGSTLedgerEntries(
     // GET GST RATES FROM TALLY PRODUCTS
     // =================================
 
-    async function getTallyProductGSTRates(
-  voucherDate,
-  companyName = ''
-) {
+   async function getTallyProductGSTRates(voucherDate) {
 
       console.log('');
 
@@ -6912,9 +6876,7 @@ function buildGSTLedgerEntries(
 
       <STATICVARIABLES>
 
-      ${companyName ? `
-  <SVCURRENTCOMPANY>${escapeXml(companyName)}</SVCURRENTCOMPANY>
-` : ''}
+    
 
         <SVEXPORTFORMAT>
           $$SysName:XML
@@ -7043,7 +7005,7 @@ function buildGSTLedgerEntries(
 
 try {
   stockGroupGstRates =
-  await getProductSyncStockGroupGstRates(companyName);
+  await getProductSyncStockGroupGstRates();
 
   console.log(
     '[GST] Stock Group rates:',
@@ -7620,7 +7582,324 @@ const grossTotal = getLineItemTotal(item);
 
     }
 
+// =================================
+// AUTOMATIC BILL REFERENCE
+// =================================
 
+function billReferenceJournal(orderId, part) {
+  const key = require('crypto')
+    .createHash('sha256')
+    .update(JSON.stringify([
+      tallyCompanyId,
+      expectedTallyCompanyName,
+      String(orderId),
+      part
+    ]))
+    .digest('hex');
+
+  const dir = path.join(
+    appDataDirectory,
+    'invoice-reference-journal'
+  );
+
+  fs.mkdirSync(dir, { recursive: true });
+
+  return path.join(dir, key + '.json');
+}
+
+
+function saveBillReferenceState(
+  file,
+  state,
+  initial = false
+) {
+  if (initial) {
+    fs.writeFileSync(
+      file,
+      JSON.stringify(state),
+      { flag: 'wx' }
+    );
+  } else {
+    const temp = file + '.tmp';
+
+    fs.writeFileSync(
+      temp,
+      JSON.stringify(state)
+    );
+
+    fs.renameSync(temp, file);
+  }
+}
+
+
+async function fetchBillReferenceVoucher(
+  masterId,
+  date
+) {
+  if (
+    !/^\d+$/.test(String(masterId)) ||
+    !/^\d{8}$/.test(date)
+  ) {
+    throw new Error(
+      'Invalid voucher identity for bill reference lookup'
+    );
+  }
+
+  const xml = `
+<ENVELOPE>
+  <HEADER>
+    <VERSION>1</VERSION>
+    <TALLYREQUEST>EXPORT</TALLYREQUEST>
+    <TYPE>COLLECTION</TYPE>
+    <ID>BridgeVoucherLookup</ID>
+  </HEADER>
+  <BODY>
+    <DESC>
+      <STATICVARIABLES>
+        <SVCURRENTCOMPANY>${escapeXml(expectedTallyCompanyName)}</SVCURRENTCOMPANY>
+        <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+        <SVFROMDATE>${date}</SVFROMDATE>
+        <SVTODATE>${date}</SVTODATE>
+      </STATICVARIABLES>
+      <TDL>
+        <TDLMESSAGE>
+          <COLLECTION NAME="BridgeVoucherLookup">
+            <TYPE>Voucher</TYPE>
+
+            <FETCH>MasterID,VoucherNumber,VoucherTypeName,Date,PartyLedgerName,GUID,AlterID</FETCH>
+
+            <FETCH>AllLedgerEntries.*</FETCH>
+            <FETCH>AllLedgerEntries.BillAllocations.*</FETCH>
+
+            <FETCH>LedgerEntries.*</FETCH>
+            <FETCH>LedgerEntries.BillAllocations.*</FETCH>
+
+            <FETCH>AllInventoryEntries.*</FETCH>
+            <FETCH>AllInventoryEntries.AccountingAllocations.*</FETCH>
+            <FETCH>AllInventoryEntries.BatchAllocations.*</FETCH>
+
+            <FILTER>BridgeVoucherFilter</FILTER>
+          </COLLECTION>
+
+          <SYSTEM TYPE="Formulae" NAME="BridgeVoucherFilter">
+            $MasterID = ${masterId}
+          </SYSTEM>
+        </TDLMESSAGE>
+      </TDL>
+    </DESC>
+  </BODY>
+</ENVELOPE>`;
+
+  const result = await postToTally(xml);
+
+  const response = String(result.data || '');
+
+  const matches = response.match(
+    /<VOUCHER\s+REMOTEID="[^"]+"[^>]*>[\s\S]*?<\/VOUCHER>/g
+  ) || [];
+
+  if (
+    !result.success ||
+    getTagValue(response, 'LINEERROR') ||
+    matches.length !== 1
+  ) {
+    throw new Error(
+      'Could not uniquely retrieve created voucher'
+    );
+  }
+
+  return matches[0]
+    .replace(/&#4;/g, '')
+    .replace(
+      /<ALLLEDGERENTRIES\.LIST\b[^>]*>[\s\S]*?<\/ALLLEDGERENTRIES\.LIST>/g,
+      ''
+    );
+}
+
+
+async function completeBillReference(
+  file,
+  state
+) {
+  await assertActiveCompanyMatchesEnv();
+
+  let voucher = await fetchBillReferenceVoucher(
+    state.masterId,
+    state.date
+  );
+
+  const number = getTagValue(
+    voucher,
+    'VOUCHERNUMBER'
+  );
+
+  const guid = getTagValue(
+    voucher,
+    'GUID'
+  );
+
+  // Verify that this is the correct invoice.
+
+  if (
+    !number ||
+    !guid ||
+    getTagValue(voucher, 'MASTERID') !== String(state.masterId) ||
+    getTagValue(voucher, 'DATE') !== state.date ||
+    getTagValue(voucher, 'PARTYLEDGERNAME') !== state.customer ||
+    getTagValue(voucher, 'VOUCHERTYPENAME') !== state.type ||
+    (state.guid && state.guid !== guid)
+  ) {
+    throw new Error(
+      'Voucher identity mismatch; manual review required'
+    );
+  }
+
+  const bills = v => (
+    v.match(
+      /<BILLALLOCATIONS\.LIST\b[^>]*>[\s\S]*?<\/BILLALLOCATIONS\.LIST>/g
+    ) || []
+  ).filter(
+    b =>
+      getTagValue(b, 'BILLTYPE') === 'New Ref' &&
+      Number(getTagValue(b, 'AMOUNT')) === state.amount
+  );
+
+  const matching = bills(voucher);
+
+  if (matching.length !== 1) {
+    throw new Error(
+      'Expected one matching New Ref allocation'
+    );
+  }
+
+  const old = getTagValue(
+    matching[0],
+    'NAME'
+  );
+
+  if (
+    old !== state.reference &&
+    old !== number
+  ) {
+    throw new Error(
+      'Unexpected bill reference; manual review required'
+    );
+  }
+
+  if (old === number && !state.guid) {
+    throw new Error(
+      'Cannot establish ownership of voucher; manual review required'
+    );
+  }
+
+  state.guid = guid;
+
+  saveBillReferenceState(file, state);
+
+  // Alter only when the reference needs changing.
+
+  if (old !== number) {
+
+    if (
+      !voucher.includes('<LEDGERENTRIES.LIST>') ||
+      !voucher.includes('<ALLINVENTORYENTRIES.LIST>')
+    ) {
+      throw new Error(
+        'Missing invoice details'
+      );
+    }
+
+    voucher = voucher.replace(
+      matching[0],
+      matching[0].replace(
+        /<NAME\b[^>]*>[\s\S]*?<\/NAME>/,
+        () => `<NAME>${escapeXml(number)}</NAME>`
+      )
+    );
+
+    voucher = voucher.replace(
+      /<VOUCHER\b[^>]*>/,
+      () => `<VOUCHER DATE="${state.date}" TAGNAME="Master ID" TAGVALUE="${state.masterId}" VCHTYPE="${escapeXml(state.type)}" ACTION="Alter" OBJVIEW="Invoice Voucher View">`
+    );
+
+    const xml = `
+<ENVELOPE>
+  <HEADER>
+    <TALLYREQUEST>Import Data</TALLYREQUEST>
+  </HEADER>
+  <BODY>
+    <IMPORTDATA>
+      <REQUESTDESC>
+        <REPORTNAME>Vouchers</REPORTNAME>
+        <STATICVARIABLES>
+          <SVCURRENTCOMPANY>${escapeXml(expectedTallyCompanyName)}</SVCURRENTCOMPANY>
+        </STATICVARIABLES>
+      </REQUESTDESC>
+      <REQUESTDATA>
+        <TALLYMESSAGE xmlns:UDF="TallyUDF">
+          ${voucher}
+        </TALLYMESSAGE>
+      </REQUESTDATA>
+    </IMPORTDATA>
+  </BODY>
+</ENVELOPE>`;
+
+    const result = await postToTally(xml);
+
+    const response = String(result.data || '');
+
+    if (
+      !result.success ||
+      getTagValue(response, 'ALTERED') !== '1' ||
+      getTagValue(response, 'CREATED') !== '0' ||
+      getTagValue(response, 'ERRORS') !== '0' ||
+      getTagValue(response, 'EXCEPTIONS') !== '0'
+    ) {
+      throw new Error(
+        'Bill reference alteration not confirmed; existing voucher retained for retry'
+      );
+    }
+  }
+
+  // Read the voucher again to verify the reference.
+
+  const verified = await fetchBillReferenceVoucher(
+    state.masterId,
+    state.date
+  );
+
+  const verifiedBills = bills(verified);
+
+  if (
+    getTagValue(verified, 'GUID') !== guid ||
+    getTagValue(verified, 'VOUCHERNUMBER') !== number ||
+    verifiedBills.length !== 1 ||
+    getTagValue(verifiedBills[0], 'NAME') !== number
+  ) {
+    throw new Error(
+      'Bill reference verification failed'
+    );
+  }
+
+  state.completed = true;
+  state.number = number;
+
+  saveBillReferenceState(file, state);
+
+  console.log(
+    '[BILL REFERENCE] Verified:',
+    number,
+    '| Master ID:',
+    state.masterId
+  );
+
+  return {
+    success: true,
+    created: 1,
+    altered: 1,
+    voucherNumber: number
+  };
+}
     // =================================
     // GENERATE INVOICE IN TALLY
     // =================================
@@ -7665,11 +7944,7 @@ const grossTotal = getLineItemTotal(item);
       // Use the GST setting selected
       // in the Tally Bridge Setup window.
 
-      const companyName =
-  options.companyName || '';
-
-const gstEnabled =
-  options.gstEnabled ?? setupGstEnabled;
+      const gstEnabled = setupGstEnabled;
 
 
       console.log(
@@ -7686,20 +7961,7 @@ const gstEnabled =
       ) {
 
         productGSTRates =
-  await getTallyProductGSTRates(
-    voucherDate,
-    companyName
-  );
-
-if (
-  options.companyName &&
-  Object.keys(productGSTRates).length === 0
-) {
-  throw new Error(
-    'Could not fetch GST rates from ' +
-    companyName
-  );
-}
+  await getTallyProductGSTRates(voucherDate);
 
       }
 
@@ -7787,7 +8049,6 @@ if (
       }
 
       const salesVoucherType =
-  options.forcedVoucherType ||
   await getSalesVoucherType();
 
   const isPosVoucher =
@@ -7908,7 +8169,8 @@ groups.get(rate).lineItems.push(invoiceableLineItems[index]);
       },
       {
         skipSplitByTaxRate: true,
-        forcedSalesLedger: group.ledgerName
+forcedSalesLedger: group.ledgerName,
+referencePart: `gst-${rate}`
       }
     );
 
@@ -8201,14 +8463,94 @@ console.log(
 
 
       // =================================
-      // BUILD TALLY VOUCHER XML
-      //
-      // IMPORTANT:
-      // DATE is placed directly inside
-      // VOUCHER.
-      // =================================
+// BUILD TALLY VOUCHER XML
+//
+// IMPORTANT:
+// DATE is placed directly inside
+// VOUCHER.
+// =================================
 
-      const xml = `
+let referenceFile;
+let referenceState;
+
+if (!isPosVoucher) {
+
+  if (
+    !expectedTallyCompanyName ||
+    !tallyCompanyId ||
+    order.id == null
+  ) {
+    throw new Error(
+      'Missing company or order identity'
+    );
+  }
+
+  referenceFile = billReferenceJournal(
+    order.id,
+    options.referencePart || 'single'
+  );
+
+  // Check whether this invoice was already attempted.
+
+  if (fs.existsSync(referenceFile)) {
+
+    referenceState = JSON.parse(
+      fs.readFileSync(
+        referenceFile,
+        'utf8'
+      )
+    );
+
+    if (!referenceState.masterId) {
+      throw new Error(
+        'Previous invoice creation outcome unknown. ' +
+        'Check Tally before retrying; journal: ' +
+        referenceFile
+      );
+    }
+
+    if (
+      referenceState.customer !== customerName ||
+      referenceState.type !== salesVoucherType ||
+      referenceState.date !== voucherDate ||
+      referenceState.amount !== -Number(
+        formatAmount(roundedTotal)
+      )
+    ) {
+      throw new Error(
+        'Order details changed since invoice creation; manual review required'
+      );
+    }
+
+    // Complete the existing invoice instead
+    // of creating a duplicate.
+
+    return await completeBillReference(
+      referenceFile,
+      referenceState
+    );
+  }
+
+  referenceState = {
+    reference:
+      'BR-' +
+      require('crypto')
+        .randomBytes(10)
+        .toString('hex'),
+
+    date: voucherDate,
+
+    customer: customerName,
+
+    type: salesVoucherType,
+
+    amount: -Number(
+      formatAmount(roundedTotal)
+    )
+  };
+}
+
+const xml = `
 
 <ENVELOPE>
 
@@ -8239,9 +8581,7 @@ console.log(
 
       <STATICVARIABLES>
 
-  ${companyName ? `
-    <SVCURRENTCOMPANY>${escapeXml(companyName)}</SVCURRENTCOMPANY>
-  ` : ''}
+
 
   <SVEXPORTFORMAT>
     $$SysName:XML
@@ -8311,7 +8651,14 @@ console.log(
     <ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>
     <ISPARTYLEDGER>Yes</ISPARTYLEDGER>
     <AMOUNT>-${formatAmount(roundedTotal)}</AMOUNT>
-  </LEDGERENTRIES.LIST>
+
+    <BILLALLOCATIONS.LIST>
+  <NAME>${escapeXml(referenceState.reference)}</NAME>
+  <BILLTYPE>New Ref</BILLTYPE>
+  <TDSDEDUCTEEISSPECIALRATE>No</TDSDEDUCTEEISSPECIALRATE>
+  <AMOUNT>-${formatAmount(roundedTotal)}</AMOUNT>
+</BILLALLOCATIONS.LIST>
+</LEDGERENTRIES.LIST>
 `}
 
 
@@ -8373,13 +8720,24 @@ console.log(
 
 
       // =================================
-      // SEND TO TALLY
-      // =================================
+// SEND TO TALLY
+// =================================
 
-      const result =
-        await postToTally(
-          xml
-        );
+if (referenceState) {
+
+  await assertActiveCompanyMatchesEnv();
+
+  saveBillReferenceState(
+    referenceFile,
+    referenceState,
+    true
+  );
+}
+
+const result =
+  await postToTally(
+    xml
+  );
 
 
       if (
@@ -8521,24 +8879,60 @@ console.log(
       // =================================
 
       if (
-        created < 1
-      ) {
+  created < 1
+) {
 
-        throw new Error(
+  throw new Error(
 
-          lineError ||
+    lineError ||
 
-          'Tally did not create the invoice.'
+    'Tally did not create the invoice.'
 
-        );
+  );
 
-      }
+}
 
 
-      // =================================
-      // SUCCESS
-      // =================================
+// =================================
+// COMPLETE AUTOMATIC BILL REFERENCE
+// =================================
 
+if (referenceState) {
+
+  const masterId = getTagValue(
+    response,
+    'LASTVCHID'
+  );
+
+  if (
+    created !== 1 ||
+    altered !== 0 ||
+    errors !== 0 ||
+    exceptions !== 0 ||
+    !/^[1-9]\d*$/.test(masterId || '')
+  ) {
+    throw new Error(
+      'Creation outcome requires manual review; do not recreate invoice'
+    );
+  }
+
+  referenceState.masterId = masterId;
+
+  saveBillReferenceState(
+    referenceFile,
+    referenceState
+  );
+
+  return await completeBillReference(
+    referenceFile,
+    referenceState
+  );
+}
+
+
+// =================================
+// SUCCESS
+// =================================
       console.log('');
 
       console.log(
@@ -8976,50 +9370,7 @@ async function markInvoiceFailed(
 
     }
 
-    function getInvoiceCreationState() {
-
-  if (!fs.existsSync(invoiceCreationStateFile)) {
-    return {};
-  }
-
-  return JSON.parse(
-    fs.readFileSync(
-      invoiceCreationStateFile,
-      'utf8'
-    )
-  );
-}
-
-
-function saveInvoiceCreationState(state) {
-
-  const tempFile =
-    invoiceCreationStateFile + '.tmp';
-
-  fs.writeFileSync(
-    tempFile,
-    JSON.stringify(state, null, 2),
-    'utf8'
-  );
-
-  fs.renameSync(
-    tempFile,
-    invoiceCreationStateFile
-  );
-}
-
-
-function isTaxInvoiceEnabled() {
-
-  const config = dotenv.parse(
-    fs.readFileSync(envPath)
-  );
-
-  return String(
-    config.GENERATE_TAX_INVOICE || 'false'
-  ).trim().toLowerCase() === 'true';
-
-}
+  
     // =================================
     // PROCESS ONE PENDING INVOICE
     // =================================
@@ -9171,184 +9522,8 @@ currentOrderId =
         // -------------------------------
         // GENERATE IN TALLY
         // -------------------------------
-let tallyResult;
-
-if (dualCompanyInvoice) {
-
-  const generateTaxInvoice =
-    isTaxInvoiceEnabled();
-
-  // =================================
-  // VALIDATE CONFIGURATION
-  // =================================
-
-  if (!estimateCompanyName) {
-    throw new Error(
-      'Estimate company name is missing.'
-    );
-  }
-
-  if (generateTaxInvoice) {
-
-    if (
-      !taxCompanyName ||
-      estimateCompanyName.toLowerCase() ===
-        taxCompanyName.toLowerCase()
-    ) {
-      throw new Error(
-        'Invalid tax company configuration.'
-      );
-    }
-
-    if (
-      !['B2B', 'B2C'].includes(taxSalesVoucherType)
-    ) {
-      throw new Error(
-        'Select B2B or B2C voucher type.'
-      );
-    }
-
-  }
-
-  // =================================
-  // LOAD EXISTING INVOICE STATUS
-  // =================================
-
-  const state = getInvoiceCreationState();
-
-  const orderKey = JSON.stringify([
-    tallyCompanyId,
-    order.id
-  ]);
-
-  if (!state[orderKey]) {
-    state[orderKey] = {
-      orderNumber: order.order_number,
-      companies: {}
-    };
-  }
-
-  const orderState = state[orderKey];
-
-  const estimateKey =
-    estimateCompanyName.toLowerCase();
-
-  const taxKey =
-    taxCompanyName.toLowerCase();
-
-  // =================================
-  // CREATE ESTIMATE INVOICE
-  // =================================
-
-  if (!orderState.companies[estimateKey]?.created) {
-
-    const estimateResult =
-      await generateInvoiceInTally(
-        invoiceData,
-        {
-          companyName: estimateCompanyName,
-          gstEnabled: false,
-          skipSplitByTaxRate: true
-        }
-      );
-
-    if (!estimateResult.success) {
-      throw new Error(
-        'Estimate invoice failed: ' +
-        estimateResult.error
-      );
-    }
-
-    // Save immediately after successful creation
-    orderState.companies[estimateKey] = {
-      created: true,
-      createdAt: new Date().toISOString()
-    };
-
-    saveInvoiceCreationState(state);
-
-    console.log(
-      '[INVOICE] Estimate invoice created successfully.'
-    );
-
-  } else {
-
-    console.log(
-      '[INVOICE] Estimate invoice already exists. Skipping.'
-    );
-
-  }
-
-  // =================================
-  // CREATE TAX INVOICE ONLY IF ENABLED
-  // =================================
-
-  if (generateTaxInvoice) {
-
-    if (!orderState.companies[taxKey]?.created) {
-
-      const taxResult =
-        await generateInvoiceInTally(
-          invoiceData,
-          {
-            companyName: taxCompanyName,
-            gstEnabled: true,
-            forcedSalesLedger: taxSalesLedger,
-            forcedVoucherType: taxSalesVoucherType,
-            skipSplitByTaxRate: true
-          }
-        );
-
-      if (!taxResult.success) {
-        throw new Error(
-          'Estimate invoice already created. ' +
-          'Tax invoice failed: ' +
-          taxResult.error
-        );
-      }
-
-      // Save tax invoice success
-      orderState.companies[taxKey] = {
-        created: true,
-        voucherType: taxSalesVoucherType,
-        createdAt: new Date().toISOString()
-      };
-
-      saveInvoiceCreationState(state);
-
-      console.log(
-        '[INVOICE] Tax invoice created successfully.'
-      );
-
-    } else {
-
-      console.log(
-        '[INVOICE] Tax invoice already exists. Skipping.'
-      );
-
-    }
-
-  } else {
-
-    console.log(
-      '[INVOICE] Tax invoice generation disabled.'
-    );
-
-  }
-
-  tallyResult = {
-    success: true,
-    order_id: order.id,
-    order_number: order.order_number
-  };
-
-} else {
-
-  // Existing single company logic
-  tallyResult =
-    await generateInvoiceInTally(invoiceData);
-
-}
+const tallyResult =
+  await generateInvoiceInTally(invoiceData);
 
 
         if (
