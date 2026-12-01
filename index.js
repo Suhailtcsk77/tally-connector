@@ -7900,6 +7900,294 @@ async function completeBillReference(
     voucherNumber: number
   };
 }
+
+// =================================
+// FETCH TALLY MASTER NAMES
+// =================================
+
+async function fetchTallyMasterNames(masterType) {
+
+  if (!['Ledger', 'Group'].includes(masterType)) {
+    throw new Error('Invalid Tally master type');
+  }
+
+  const collectionName =
+    'BridgeInvoice' + masterType + 'Names';
+
+  const xml = `
+<ENVELOPE>
+  <HEADER>
+    <VERSION>1</VERSION>
+    <TALLYREQUEST>EXPORT</TALLYREQUEST>
+    <TYPE>COLLECTION</TYPE>
+    <ID>${collectionName}</ID>
+  </HEADER>
+
+  <BODY>
+    <DESC>
+      <STATICVARIABLES>
+        <SVCURRENTCOMPANY>${escapeXml(expectedTallyCompanyName)}</SVCURRENTCOMPANY>
+        <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+      </STATICVARIABLES>
+
+      <TDL>
+        <TDLMESSAGE>
+
+          <COLLECTION NAME="${collectionName}">
+            <TYPE>${masterType}</TYPE>
+            <FETCH>Name</FETCH>
+          </COLLECTION>
+
+        </TDLMESSAGE>
+      </TDL>
+
+    </DESC>
+  </BODY>
+</ENVELOPE>`;
+
+  const result = await postToTally(xml);
+
+  const response = String(result.data || '');
+
+  if (
+    !result.success ||
+    getTagValue(response, 'LINEERROR') ||
+    getTagValue(response, 'STATUS') !== '1' ||
+    !/<COLLECTION(?:\s[^>]*)?>/i.test(response)
+  ) {
+    throw new Error(
+      'Could not retrieve Tally ' + masterType + ' names'
+    );
+  }
+
+  const names = new Map();
+
+  const regex = new RegExp(
+    `<${masterType}(?=[\\s>])[^>]*>[\\s\\S]*?<\\/${masterType}>`,
+    'gi'
+  );
+
+  const matches = response.match(regex) || [];
+
+  for (const block of matches) {
+
+    const openingTag =
+      block.match(/^<[^>]+>/)?.[0] || '';
+
+    const attributeName =
+      openingTag.match(/\bNAME="([^"]*)"/i)?.[1];
+
+    const name = String(
+      attributeName
+        ? decodeXml(attributeName)
+        : getTagValue(block, 'NAME') || ''
+    ).trim();
+
+    if (name) {
+
+      names.set(
+        name.toLowerCase(),
+        name
+      );
+
+    }
+  }
+
+  return names;
+}
+
+// =================================
+// AUTO CREATE MISSING CUSTOMER
+// =================================
+
+async function ensureInvoiceCustomerExists(order) {
+
+  await assertActiveCompanyMatchesEnv();
+
+  const customerName = String(
+    order.costomer_id || ''
+  ).trim();
+
+  const customerBeat = String(
+    order.customer_beat || ''
+  ).trim();
+
+  if (!customerName) {
+    throw new Error(
+      'Customer name is missing from order'
+    );
+  }
+
+  console.log(
+    '[CUSTOMER CHECK]',
+    customerName
+  );
+
+  // =================================
+  // CHECK EXISTING CUSTOMER
+  // =================================
+
+  const existingLedgers =
+    await fetchTallyMasterNames('Ledger');
+
+  const existingCustomer =
+    existingLedgers.get(
+      customerName.toLowerCase()
+    );
+
+  if (existingCustomer) {
+
+    console.log(
+      '[CUSTOMER CHECK] Already exists:',
+      existingCustomer
+    );
+
+    return existingCustomer;
+  }
+
+  // =================================
+  // DETERMINE CUSTOMER GROUP
+  // =================================
+
+  const existingGroups =
+    await fetchTallyMasterNames('Group');
+
+  let parentGroup = 'Sundry Debtors';
+
+  if (customerBeat) {
+
+    const matchingGroup =
+      existingGroups.get(
+        customerBeat.toLowerCase()
+      );
+
+    if (matchingGroup) {
+
+      parentGroup = matchingGroup;
+
+    }
+  }
+
+  if (
+    !existingGroups.has(
+      parentGroup.toLowerCase()
+    )
+  ) {
+    throw new Error(
+      'Customer parent group not found: ' +
+      parentGroup
+    );
+  }
+
+  console.log(
+    '[CUSTOMER CREATE] Name:',
+    customerName
+  );
+
+  console.log(
+    '[CUSTOMER CREATE] Beat:',
+    customerBeat || '(empty)'
+  );
+
+  console.log(
+    '[CUSTOMER CREATE] Under:',
+    parentGroup
+  );
+
+  // =================================
+  // CREATE CUSTOMER LEDGER XML
+  // =================================
+
+  const xml = `
+<ENVELOPE>
+
+  <HEADER>
+    <TALLYREQUEST>Import Data</TALLYREQUEST>
+  </HEADER>
+
+  <BODY>
+
+    <IMPORTDATA>
+
+      <REQUESTDESC>
+
+        <REPORTNAME>All Masters</REPORTNAME>
+
+        <STATICVARIABLES>
+          <SVCURRENTCOMPANY>${escapeXml(expectedTallyCompanyName)}</SVCURRENTCOMPANY>
+        </STATICVARIABLES>
+
+      </REQUESTDESC>
+
+      <REQUESTDATA>
+
+        <TALLYMESSAGE xmlns:UDF="TallyUDF">
+
+          <LEDGER
+            NAME="${escapeXml(customerName)}"
+            ACTION="Create"
+          >
+
+            <NAME>${escapeXml(customerName)}</NAME>
+
+            <PARENT>${escapeXml(parentGroup)}</PARENT>
+
+            <ISBILLWISEON>Yes</ISBILLWISEON>
+
+          </LEDGER>
+
+        </TALLYMESSAGE>
+
+      </REQUESTDATA>
+
+    </IMPORTDATA>
+
+  </BODY>
+
+</ENVELOPE>`;
+
+  await assertActiveCompanyMatchesEnv();
+
+  const result = await postToTally(xml);
+
+  const response = String(result.data || '');
+
+  console.log(
+    '[CUSTOMER CREATE] Tally response:',
+    response
+  );
+
+  // =================================
+  // VERIFY CUSTOMER CREATION
+  // =================================
+
+  const verifiedLedgers =
+    await fetchTallyMasterNames('Ledger');
+
+  const verifiedCustomer =
+    verifiedLedgers.get(
+      customerName.toLowerCase()
+    );
+
+  if (!verifiedCustomer) {
+
+    throw new Error(
+      getTagValue(response, 'LINEERROR') ||
+      'Could not create customer in Tally: ' +
+      customerName
+    );
+
+  }
+
+  console.log(
+    '[CUSTOMER CREATE] Verified:',
+    verifiedCustomer,
+    '| Under:',
+    parentGroup
+  );
+
+  return verifiedCustomer;
+}
     // =================================
     // GENERATE INVOICE IN TALLY
     // =================================
@@ -8013,9 +8301,9 @@ async function completeBillReference(
       // =================================
 
       const customerName =
-        getInvoiceCustomerName(
-          invoiceData
-        );
+  options.referencePart
+    ? String(order.costomer_id || '').trim()
+    : await ensureInvoiceCustomerExists(order);
 
 
       if (
