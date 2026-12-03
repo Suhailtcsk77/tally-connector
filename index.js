@@ -3513,6 +3513,47 @@ if (CUSTOMER_SYNC_PREVIEW_ONLY) {
   };
 }
 
+let skippedCustomerCreationInProgress = false;
+
+async function createSkippedCustomersInSupabase() {
+  if (
+    skippedCustomerCreationInProgress ||
+    customerBalanceSyncInProgress ||
+    productSyncInProgress
+  ) {
+    throw new Error('Another sync is already running.');
+  }
+
+  skippedCustomerCreationInProgress = true;
+
+  try {
+    if (!tallyCompanyId) {
+      throw new Error('Tally company ID is missing.');
+    }
+
+    await assertActiveCompanyMatchesEnv();
+
+    const customers = await fetchCustomersFromTally();
+
+    if (customers.length === 0) {
+      return {
+        success: true,
+        inserted: 0
+      };
+    }
+
+    const result =
+      await writeCustomersThroughEdgeFunction(customers);
+
+    return {
+      success: true,
+      inserted: result.inserted || 0
+    };
+
+  } finally {
+    skippedCustomerCreationInProgress = false;
+  }
+}
 
 const customerBalanceSyncCacheFile = path.join(
   appDataDirectory,
@@ -3778,6 +3819,32 @@ process.stdin.on('data', chunk => {
   continue;
 }
 
+if (command.command === 'create-skipped-customers') {
+
+  createSkippedCustomersInSupabase()
+    .then(result => {
+      process.stdout.write(
+        'SKIPPED_CUSTOMERS_CREATE_RESULT:' +
+        JSON.stringify(result) + '\n'
+      );
+    })
+    .catch(error => {
+      console.error(
+        '[SKIPPED CUSTOMER CREATE ERROR]',
+        error.message
+      );
+
+      process.stdout.write(
+        'SKIPPED_CUSTOMERS_CREATE_RESULT:' +
+        JSON.stringify({
+          success: false,
+          error: error.message
+        }) + '\n'
+      );
+    });
+
+  continue;
+}
 
 if (command.command === 'sync-customers-once') {
   syncCustomersToSupabaseOnce()
@@ -3819,7 +3886,11 @@ if (command.command === 'set-auto-data-sync') {
 }
 
 if (command.command === 'sync-data') {
-  if (productSyncInProgress || customerBalanceSyncInProgress) {
+  if (
+    productSyncInProgress ||
+    customerBalanceSyncInProgress ||
+    skippedCustomerCreationInProgress
+  ) {
     process.stdout.write(
       'SYNC_DATA_RESULT:' +
       JSON.stringify({
@@ -4108,11 +4179,12 @@ const CUSTOMER_BALANCE_SYNC_INTERVAL_MS = 60 * 1000;
 
 setInterval(async () => {
   if (
-    !automaticDataSyncEnabled ||
-    customerBalanceSyncInProgress
-  ) {
-    return;
-  }
+  !automaticDataSyncEnabled ||
+  customerBalanceSyncInProgress ||
+  skippedCustomerCreationInProgress
+) {
+  return;
+}
 
   try {
     await syncCustomerBalancesToSupabase();

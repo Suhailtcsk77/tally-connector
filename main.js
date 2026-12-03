@@ -123,6 +123,7 @@ let productSyncEnabled = true;
 let syncProductsAfterSetup = false;
 let syncCustomersAfterSetup = false;
 let customerSyncRunning = false;
+let skippedCustomerCreationRunning = false;
 let bridgeStdoutBuffer = '';
 
 let activationWindow = null;
@@ -2373,13 +2374,14 @@ function showSyncSnackbar(message, success = true, title = null) {
 
 
 function requestManualSync() {
-  if (
-    manualSyncRunning ||
-    productSyncRunning ||
-    customerSyncRunning
-  ) {
-    return;
-  }
+ if (
+  manualSyncRunning ||
+  productSyncRunning ||
+  customerSyncRunning ||
+  skippedCustomerCreationRunning
+) {
+  return;
+}
 
   
 if (!bridgeProcess?.stdin?.writable) {
@@ -2460,6 +2462,46 @@ function requestProductSync() {
   );
 }
 
+function requestSkippedCustomerCreation() {
+
+  if (
+    skippedCustomerCreationRunning ||
+    manualSyncRunning ||
+    productSyncRunning ||
+    customerSyncRunning
+  ) {
+    return;
+  }
+
+  if (!bridgeProcess?.stdin?.writable) {
+    showSyncSnackbar(
+      'Tally Bridge is not running.',
+      false
+    );
+    return;
+  }
+
+  skippedCustomerCreationRunning = true;
+  updateMenu();
+
+  bridgeProcess.stdin.write(
+    JSON.stringify({
+      command: 'create-skipped-customers'
+    }) + '\n',
+
+    error => {
+      if (error) {
+        skippedCustomerCreationRunning = false;
+        updateMenu();
+
+        showSyncSnackbar(
+          'Could not create customers: ' + error.message,
+          false
+        );
+      }
+    }
+  );
+}
 
 function requestCustomerSync() {
   if (
@@ -2948,6 +2990,67 @@ if (line.startsWith('SYNC_DATA_RESULT:')) {
 }
 
 
+const skippedCustomerPrefix =
+  'SKIPPED_CUSTOMERS_CREATE_RESULT:';
+
+if (line.startsWith(skippedCustomerPrefix)) {
+
+  skippedCustomerCreationRunning = false;
+  updateMenu();
+
+  try {
+    const result = JSON.parse(
+      line.slice(skippedCustomerPrefix.length)
+    );
+
+    if (result.success) {
+
+      const inserted = Number(result.inserted);
+
+      if (!Number.isSafeInteger(inserted) || inserted < 0) {
+        throw new Error('Invalid inserted customer count.');
+      }
+
+      if (inserted === 0) {
+
+        showSyncSnackbar(
+          'No new customers to create.',
+          true,
+          'Customer Creation'
+        );
+
+      } else {
+
+        showSyncSnackbar(
+          `${inserted} ${inserted === 1 ? 'customer' : 'customers'} created successfully.`,
+          true,
+          'Customer Creation Successful'
+        );
+
+      }
+
+    } else {
+
+      showSyncSnackbar(
+        result.error || 'Customer creation failed.',
+        false,
+        'Customer Creation Failed'
+      );
+
+    }
+
+  } catch (error) {
+
+    showSyncSnackbar(
+      'Could not read customer creation result: ' +
+      error.message,
+      false
+    );
+
+  }
+
+  continue;
+}
 
 const customerPrefix = 'CUSTOMER_SYNC_RESULT:';
 
@@ -3087,6 +3190,7 @@ if (line.startsWith(customerPrefix)) {
       manualSyncRunning = false;
 productSyncRunning = false;
 customerSyncRunning = false;
+skippedCustomerCreationRunning = false;
 
 
       updateMenu();
@@ -3132,6 +3236,7 @@ customerSyncRunning = false;
         manualSyncRunning = false;
 productSyncRunning = false;
 customerSyncRunning = false;
+skippedCustomerCreationRunning = false;
 
 
       updateMenu();
@@ -4131,13 +4236,30 @@ function updateMenu() {
     activated &&
     setupComplete &&
     isRunning &&
-    !manualSyncRunning &&
+        !manualSyncRunning &&
     !productSyncRunning &&
-    !customerSyncRunning,
+    !customerSyncRunning &&
+    !skippedCustomerCreationRunning,
 
   click: requestManualSync
 },
 
+{
+  label: skippedCustomerCreationRunning
+    ? 'Creating Skipped Customers...'
+    : 'Create Skipped Customers',
+
+  enabled:
+    activated &&
+    setupComplete &&
+    isRunning &&
+    !manualSyncRunning &&
+    !productSyncRunning &&
+    !customerSyncRunning &&
+    !skippedCustomerCreationRunning,
+
+  click: requestSkippedCustomerCreation
+},
 
 {
   label: getLastSyncLabel(),
