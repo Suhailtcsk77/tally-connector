@@ -3582,6 +3582,52 @@ async function syncCustomerBalancesToSupabase() {
 
     const customers = await fetchCustomersFromTally();
 
+    const totalDebtors = customers.reduce((total, customer) => {
+  const balance = Number(customer.balance);
+
+  if (!Number.isFinite(balance) || balance <= 0) {
+    return total;
+  }
+
+  return total + balance;
+}, 0);
+
+console.log("Total Debtors:", totalDebtors);
+
+const totalResponse = await axios.post(
+  `${supabaseUrl.replace(/\/+$/, '')}/functions/v1/tally-bridge-customer-balances`,
+  {
+    bridge_secret: bridgeSecret,
+    action: "update_total_debtors",
+    total_debtors: totalDebtors
+  },
+  {
+    headers: {
+      'Content-Type': 'application/json',
+      apikey: supabaseKey,
+      Authorization: `Bearer ${supabaseKey}`
+    },
+    timeout: 60000
+  }
+);
+
+if (totalResponse.data?.success !== true) {
+  throw new Error(
+    totalResponse.data?.error ||
+    'Failed to update total debtors'
+  );
+}
+
+console.log(
+  '[COMPANY SYNC] Successfully updated total debtors:',
+  totalResponse.data.total_debtors
+);
+
+console.log(
+  '[COMPANY SYNC] Total debtors saved:',
+  totalResponse.data.total_debtors
+);
+
     const cacheRoot =
       loadJsonFile(customerBalanceSyncCacheFile) || {};
 
