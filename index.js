@@ -8143,6 +8143,110 @@ async function fetchTallyMasterNames(masterType) {
   return names;
 }
 
+
+// =================================
+// CHECK CUSTOMER BILL-WISE SETTING
+// =================================
+
+async function getCustomerBillWiseSetting(customerName) {
+
+  const collectionName = 'BridgeCustomerBillWiseSetting';
+
+  const xml = `
+<ENVELOPE>
+  <HEADER>
+    <VERSION>1</VERSION>
+    <TALLYREQUEST>EXPORT</TALLYREQUEST>
+    <TYPE>COLLECTION</TYPE>
+    <ID>${collectionName}</ID>
+  </HEADER>
+  <BODY>
+    <DESC>
+      <STATICVARIABLES>
+        <SVCURRENTCOMPANY>${escapeXml(expectedTallyCompanyName)}</SVCURRENTCOMPANY>
+        <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+      </STATICVARIABLES>
+      <TDL>
+        <TDLMESSAGE>
+          <COLLECTION NAME="${collectionName}">
+            <TYPE>Ledger</TYPE>
+            <FETCH>Name,IsBillWiseOn</FETCH>
+            <FILTER>BridgeCustomerFilter</FILTER>
+          </COLLECTION>
+
+          <SYSTEM TYPE="Formulae" NAME="BridgeCustomerFilter">
+            $Name = "${escapeXml(customerName)}"
+          </SYSTEM>
+        </TDLMESSAGE>
+      </TDL>
+    </DESC>
+  </BODY>
+</ENVELOPE>`;
+
+  const result = await postToTally(xml);
+
+  if (!result.success) {
+    throw new Error(
+      'Could not check customer bill-wise setting in Tally.'
+    );
+  }
+
+  const response = String(result.data || '');
+
+  if (getTagValue(response, 'LINEERROR')) {
+    throw new Error(
+      'Tally error while checking customer bill-wise setting: ' +
+      getTagValue(response, 'LINEERROR')
+    );
+  }
+
+  const ledgers = response.match(
+    /<LEDGER\b[^>]*>[\s\S]*?<\/LEDGER>/gi
+  ) || [];
+
+  const matchingLedger = ledgers.find(ledger => {
+
+    const openingTag = ledger.match(/^<LEDGER\b[^>]*>/i)?.[0] || '';
+
+    const attributeName = openingTag.match(/\bNAME="([^"]*)"/i)?.[1];
+
+    const name = attributeName
+      ? decodeXml(attributeName)
+      : getTagValue(ledger, 'NAME');
+
+    return normalizeName(name) === normalizeName(customerName);
+  });
+
+  if (!matchingLedger) {
+    throw new Error(
+      'Could not retrieve customer ledger setting: ' + customerName
+    );
+  }
+
+  const setting = String(
+    getTagValue(matchingLedger, 'ISBILLWISEON') || ''
+  ).trim().toLowerCase();
+
+  if (setting !== 'yes' && setting !== 'no') {
+    throw new Error(
+      'Tally did not return a valid bill-wise setting for: ' +
+      customerName
+    );
+  }
+
+  const enabled = setting === 'yes';
+
+  console.log(
+    '[BILL-WISE SETTING]',
+    customerName,
+    'Maintain balances bill-by-bill:',
+    enabled ? 'ON' : 'OFF'
+  );
+
+  return enabled;
+}
+
+
 // =================================
 // AUTO CREATE MISSING CUSTOMER
 // =================================
@@ -8451,6 +8555,13 @@ async function ensureInvoiceCustomerExists(order) {
   options.referencePart
     ? String(order.costomer_id || '').trim()
     : await ensureInvoiceCustomerExists(order);
+
+    // =================================
+// GET CUSTOMER BILL-WISE SETTING
+// =================================
+
+const maintainBillWise =
+  await getCustomerBillWiseSetting(customerName);
 
 
       if (
@@ -8908,7 +9019,7 @@ console.log(
 let referenceFile;
 let referenceState;
 
-if (!isPosVoucher) {
+if (!isPosVoucher && maintainBillWise) {
 
   if (
     !expectedTallyCompanyName ||
@@ -9070,7 +9181,8 @@ const xml = `
           <!-- CUSTOMER / PARTY ENTRY -->
           <!-- ========================= -->
 
-          ${isPosVoucher ? `
+          
+${isPosVoucher ? `
   <LEDGERENTRIES.LIST>
     <LEDGERNAME>${escapeXml(customerName)}</LEDGERNAME>
     <POSPAYMENTTYPE>Gift</POSPAYMENTTYPE>
@@ -9080,7 +9192,8 @@ const xml = `
     <ISLASTDEEMEDPOSITIVE>Yes</ISLASTDEEMEDPOSITIVE>
     <AMOUNT>-${formatAmount(roundedTotal)}</AMOUNT>
   </LEDGERENTRIES.LIST>
-` : `
+` : maintainBillWise ? `
+  <!-- BILL-WISE ON: CURRENT METHOD -->
   <LEDGERENTRIES.LIST>
     <LEDGERNAME>${escapeXml(customerName)}</LEDGERNAME>
     <ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>
@@ -9088,13 +9201,22 @@ const xml = `
     <AMOUNT>-${formatAmount(roundedTotal)}</AMOUNT>
 
     <BILLALLOCATIONS.LIST>
-  <NAME>${escapeXml(referenceState.reference)}</NAME>
-  <BILLTYPE>New Ref</BILLTYPE>
-  <TDSDEDUCTEEISSPECIALRATE>No</TDSDEDUCTEEISSPECIALRATE>
-  <AMOUNT>-${formatAmount(roundedTotal)}</AMOUNT>
-</BILLALLOCATIONS.LIST>
-</LEDGERENTRIES.LIST>
+      <NAME>${escapeXml(referenceState.reference)}</NAME>
+      <BILLTYPE>New Ref</BILLTYPE>
+      <TDSDEDUCTEEISSPECIALRATE>No</TDSDEDUCTEEISSPECIALRATE>
+      <AMOUNT>-${formatAmount(roundedTotal)}</AMOUNT>
+    </BILLALLOCATIONS.LIST>
+  </LEDGERENTRIES.LIST>
+` : `
+  <!-- BILL-WISE OFF: OLD METHOD -->
+  <LEDGERENTRIES.LIST>
+    <LEDGERNAME>${escapeXml(customerName)}</LEDGERNAME>
+    <ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>
+    <ISPARTYLEDGER>Yes</ISPARTYLEDGER>
+    <AMOUNT>-${formatAmount(roundedTotal)}</AMOUNT>
+  </LEDGERENTRIES.LIST>
 `}
+
 
 
           <!-- ========================= -->
